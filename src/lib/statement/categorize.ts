@@ -45,6 +45,15 @@ export interface Suggestion {
 export const AMAZON_CATEGORY_NAME = "Amazon";
 /** Segnaposto: la categoria "Amazon" non esiste ancora e verrà creata al momento dell'import. */
 export const NEW_AMAZON_CATEGORY_ID = "__new_amazon__";
+/** Categorie "Altro" virtuali: create all'import se la famiglia non le ha (mai ripiegare su una categoria a caso). */
+export const NEW_OTHER_EXPENSE_ID = "__new_other_expense__";
+export const NEW_OTHER_INCOME_ID = "__new_other_income__";
+/** Categorie che l'import crea al bisogno: id virtuale → nome e tipo. */
+export const VIRTUAL_CATEGORIES: Record<string, { name: string; type: "expense" | "income" }> = {
+    [NEW_AMAZON_CATEGORY_ID]: { name: AMAZON_CATEGORY_NAME, type: "expense" },
+    [NEW_OTHER_EXPENSE_ID]: { name: "Altro", type: "expense" },
+    [NEW_OTHER_INCOME_ID]: { name: "Altre entrate", type: "income" },
+};
 
 // ---------------------------------------------------------------------------
 // Testo e chiavi esercente
@@ -153,10 +162,13 @@ export function createCategoryResolver(categories: CategoryLike[]) {
             cur = FALLBACK[cur];
         }
         if (!found) {
+            // MAI la prima categoria disponibile (es. "Abbigliamento" in ordine alfabetico):
+            // si usa "Altro"/"Altre entrate", creata all'import se non esiste.
             const type = CONCEPT_TYPE(concept);
             found = direct(type === "income" ? "otherIncome" : "other")
-                ?? categories.find(c => c.type === type && !normText(c.name).includes("giroconto"))
-                ?? null;
+                ?? (type === "income"
+                    ? { id: NEW_OTHER_INCOME_ID, ...VIRTUAL_CATEGORIES[NEW_OTHER_INCOME_ID] }
+                    : { id: NEW_OTHER_EXPENSE_ID, ...VIRTUAL_CATEGORIES[NEW_OTHER_EXPENSE_ID] });
         }
         cache.set(concept, found);
         return found;
@@ -241,7 +253,7 @@ const RULES: KeywordRule[] = [
         concept: "clothing", reason: "Abbigliamento",
         keywords: ["zara", "h&m", "hm", "ovs", "decathlon", "calzedonia", "intimissimi", "tezenis", "benetton", "primark",
             "kiabi", "terranova", "bershka", "pull and bear", "stradivarius", "mango", "pittarello", "scarpe", "footlocker",
-            "foot locker", "piazza italia", "original marines", "coin", "upim", "shein", "abbigliamento", "calzature"],
+            "foot locker", "piazza italia", "original marines", "coin", "upim", "shein", "abbigliamento", "calzature", "pepco", "globo", "kik", "kik tessili", "luis evolution", "primark", "benetton", "intimissimi", "tezenis"],
     },
     { concept: "fees", reason: "Spese bancarie", keywords: ["commissioni", "commissione", "canone", "imposta di bollo", "bollo", "spese tenuta conto", "competenze"] },
 ];

@@ -1,5 +1,6 @@
 "use client";
 
+import { MiscategorizedFix } from "@/components/import/MiscategorizedFix";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { endOfMonth, format, startOfMonth } from "date-fns";
@@ -24,8 +25,7 @@ import { isJointAccount, isMealVoucherAccount, parentsOf } from "@/lib/familySco
 import { selectGroupExpenses } from "@/lib/rebalance";
 import { parseStatementFile, type StatementRow } from "@/lib/statement/parseStatement";
 import {
-    AMAZON_CATEGORY_NAME,
-    NEW_AMAZON_CATEGORY_ID,
+    VIRTUAL_CATEGORIES,
     createCategorizer,
     merchantKey,
     type HistoryItem,
@@ -182,8 +182,10 @@ export default function ImportStatementPage() {
         history.forEach(h => h.category_id && usage.set(h.category_id, (usage.get(h.category_id) ?? 0) + 1));
         rows.forEach(r => r.categoryId && usage.set(r.categoryId, (usage.get(r.categoryId) ?? 0) + 1));
         const list: { id: string; name: string; type: TransactionType }[] = categories.map(c => ({ id: c.id, name: c.name, type: c.type }));
-        if (!categories.some(c => c.type === "expense" && c.name.trim().toLowerCase() === "amazon")) {
-            list.push({ id: NEW_AMAZON_CATEGORY_ID, name: AMAZON_CATEGORY_NAME, type: "expense" });
+        for (const [id, v] of Object.entries(VIRTUAL_CATEGORIES)) {
+            if (!categories.some(c => c.type === v.type && c.name.trim().toLowerCase() === v.name.toLowerCase())) {
+                list.push({ id, name: v.name, type: v.type });
+            }
         }
         return list.sort((a, b) => (usage.get(b.id) ?? 0) - (usage.get(a.id) ?? 0) || a.name.localeCompare(b.name));
     }, [categories, history, rows]);
@@ -325,21 +327,20 @@ export default function ImportStatementPage() {
         busyRef.current = true;
         setImporting(true);
         try {
-            // "Amazon" diventa una categoria a sé: la creiamo se serve
-            let amazonId: string | null = null;
-            if (toInsert.some(r => r.categoryId === NEW_AMAZON_CATEGORY_ID)) {
-                const existingAmazon = categories.find(c => c.type === "expense" && c.name.trim().toLowerCase() === "amazon");
-                if (existingAmazon) amazonId = existingAmazon.id;
-                else {
-                    const { data, error } = await supabase
-                        .from("categories")
-                        .insert({ name: AMAZON_CATEGORY_NAME, type: "expense", family_id: familyId })
-                        .select("*")
-                        .single();
-                    if (error || !data) throw new Error(`Categoria Amazon non creata: ${error?.message ?? "errore"}`);
-                    amazonId = (data as Category).id;
-                    setCategories(prev => [...prev, data as Category]);
-                }
+            // Categorie create al bisogno ("Amazon", "Altro", "Altre entrate"): mai una categoria a caso
+            const createdIds = new Map<string, string>();
+            for (const [virtualId, v] of Object.entries(VIRTUAL_CATEGORIES)) {
+                if (!toInsert.some(r => r.categoryId === virtualId)) continue;
+                const existing = categories.find(c => c.type === v.type && c.name.trim().toLowerCase() === v.name.toLowerCase());
+                if (existing) { createdIds.set(virtualId, existing.id); continue; }
+                const { data, error } = await supabase
+                    .from("categories")
+                    .insert({ name: v.name, type: v.type, family_id: familyId })
+                    .select("*")
+                    .single();
+                if (error || !data) throw new Error(`Categoria ${v.name} non creata: ${error?.message ?? "errore"}`);
+                createdIds.set(virtualId, (data as Category).id);
+                setCategories(prev => [...prev, data as Category]);
             }
             const fallbackCat = (type: TransactionType) =>
                 categories.find(c => c.type === type && c.name.trim().toLowerCase() === "altro")?.id ?? null;
@@ -347,7 +348,7 @@ export default function ImportStatementPage() {
 
             const payload = toInsert.flatMap(r => {
                 const payer = payerFor(r);
-                const categoryId = r.categoryId === NEW_AMAZON_CATEGORY_ID ? amazonId : r.categoryId ?? fallbackCat(r.type);
+                const categoryId = r.categoryId && createdIds.has(r.categoryId) ? createdIds.get(r.categoryId)! : r.categoryId ?? fallbackCat(r.type);
                 const base = {
                     amount: Math.round(Math.abs(r.row.amount) * 100) / 100,
                     description: r.description.trim() || "Movimento bancario",
@@ -432,6 +433,10 @@ export default function ImportStatementPage() {
                     <span className="flex-1">{setupError}</span>
                     <button type="button" onClick={() => loadSetup()} className="min-h-11 px-3 rounded-xl font-bold active:bg-rose-100">Riprova</button>
                 </div>
+            )}
+
+            {step === "upload" && familyId && jointAccount && !setupLoading && (
+                <MiscategorizedFix familyId={familyId} jointAccountId={jointAccount.id} categories={categories} members={members} onFixed={loadSetup} />
             )}
 
             {step === "upload" && (
