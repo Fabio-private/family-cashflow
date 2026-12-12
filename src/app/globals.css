@@ -37,11 +37,11 @@
 @layer components {
   /* Card base: niente effetti hover "flottanti" (su touch restano incastrati) */
   .soft-card {
-    @apply bg-white rounded-3xl p-4 md:p-6 border border-slate-200/60 shadow-[0_1px_2px_rgba(15,23,42,0.04)];
+    @apply min-w-0 bg-white rounded-3xl p-4 md:p-6 border border-slate-200/60 shadow-[0_1px_2px_rgba(15,23,42,0.04)];
   }
 
   .card {
-    @apply bg-white rounded-3xl border border-slate-200/60 shadow-[0_1px_2px_rgba(15,23,42,0.04)];
+    @apply min-w-0 bg-white rounded-3xl border border-slate-200/60 shadow-[0_1px_2px_rgba(15,23,42,0.04)];
   }
 
   .section-title {

@@ -145,7 +145,8 @@ export function TransactionsView({ initial }: { initial: TransactionsInitial }) 
             else d.expense += Number(t.amount);
             map.set(t.date, d);
         }
-        return [...map.entries()];
+        // Giorni dal più recente: non dipendiamo dall'ordinamento del server.
+        return [...map.entries()].sort((a, b) => b[0].localeCompare(a[0]));
     }, [filtered]);
 
     const advancedCount = countAdvancedFilters(filters);
