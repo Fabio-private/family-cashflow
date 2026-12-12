@@ -4,6 +4,9 @@ import { useEffect, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { X } from "lucide-react";
 
+// Pila dei pannelli aperti: Esc e il blocco scroll riguardano solo quello in cima.
+const openStack: symbol[] = [];
+
 interface SheetProps {
     open: boolean;
     onClose: () => void;
@@ -23,12 +26,17 @@ interface SheetProps {
 export function Sheet({ open, onClose, title, subtitle, children, footer, size = "md" }: SheetProps) {
     useEffect(() => {
         if (!open) return;
-        const prev = document.body.style.overflow;
+        const id = Symbol("sheet");
+        openStack.push(id);
         document.body.style.overflow = "hidden";
-        const onKey = (e: KeyboardEvent) => e.key === "Escape" && onClose();
+        const onKey = (e: KeyboardEvent) => {
+            if (e.key === "Escape" && openStack[openStack.length - 1] === id) onClose();
+        };
         window.addEventListener("keydown", onKey);
         return () => {
-            document.body.style.overflow = prev;
+            const i = openStack.indexOf(id);
+            if (i >= 0) openStack.splice(i, 1);
+            if (openStack.length === 0) document.body.style.overflow = "";
             window.removeEventListener("keydown", onKey);
         };
     }, [open, onClose]);

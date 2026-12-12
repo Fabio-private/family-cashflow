@@ -1,10 +1,23 @@
 "use client";
 
-import { useState, useEffect, useMemo } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import { format, subDays } from "date-fns";
+import { AlertTriangle, Repeat, Search, Trash2, TrendingDown, TrendingUp } from "lucide-react";
 import { supabase } from "@/lib/supabase";
-import { FamilyMember, Category, TransactionType, Account, Transaction } from "@/lib/types";
-import { X, Euro, Calendar as CalendarIcon, FileText, User, Tag, TrendingUp, TrendingDown, Plus, Sparkles, Search } from "lucide-react";
+import type { Account, Category, FamilyMember, Transaction, TransactionType } from "@/lib/types";
 import { useAuth } from "@/context/AuthContext";
+import { Sheet, ConfirmSheet } from "@/components/ui/Sheet";
+import { useToast } from "@/components/ui/Toast";
+import { formatEUR, todayISO } from "@/lib/format";
+import { accountLabel, classify, isJointAccount, isMealVoucherAccount, parentsOf } from "@/lib/familyScope";
+import {
+    amountToInput,
+    derivePayer,
+    isGiroCategory,
+    parseAmount,
+    sanitizeAmountInput,
+    sortAccounts,
+} from "@/components/transactions/helpers";
 
 interface AddTransactionModalProps {
     onClose: () => void;
@@ -13,508 +26,537 @@ interface AddTransactionModalProps {
     transactionToEdit?: Transaction | null;
 }
 
+type HistoryRow = Pick<Transaction, "description" | "amount" | "type" | "category_id" | "account_id" | "beneficiary_id" | "payer_id" | "date">;
+
+const QUOTA_DESCRIPTION = "Quota Mensile Fideuram";
+const CATS_COLLAPSED = 8;
+const errMsg = (e: unknown) => (e && typeof e === "object" && "message" in e ? String((e as { message: unknown }).message) : "errore sconosciuto");
+
+/**
+ * Inserimento / modifica rapida di un movimento (bottom sheet mobile).
+ * Edit vero solo se transactionToEdit ha un id; senza id i valori sono solo precompilati (es. riconciliazione).
+ */
 export function AddTransactionModal({ onClose, onSuccess, initialIsRecurring = false, transactionToEdit }: AddTransactionModalProps) {
     const { member } = useAuth();
+    const toast = useToast();
+    const initialRef = useRef(transactionToEdit ?? null);
+    const prefill = initialRef.current;
+    const isEditMode = !!prefill?.id;
+
     const [members, setMembers] = useState<FamilyMember[]>([]);
     const [categories, setCategories] = useState<Category[]>([]);
     const [accounts, setAccounts] = useState<Account[]>([]);
-    const [loading, setLoading] = useState(false);
+    const [history, setHistory] = useState<HistoryRow[]>([]);
+    const [loaded, setLoaded] = useState(false);
 
-    const [amount, setAmount] = useState("");
-    const [description, setDescription] = useState("");
-    const [type, setType] = useState<TransactionType>("expense");
-    const [categoryId, setCategoryId] = useState("");
-    const [payerId, setPayerId] = useState("");
-    const [beneficiaryId, setBeneficiaryId] = useState(""); // "" means Family
-    const [accountId, setAccountId] = useState("");
-    const [date, setDate] = useState(new Date().toISOString().split('T')[0]);
-    const [isRecurring, setIsRecurring] = useState(initialIsRecurring);
-    const [allTransactions, setAllTransactions] = useState<any[]>([]);
+    const [type, setType] = useState<TransactionType>(prefill?.type ?? "expense");
+    const [amount, setAmount] = useState(amountToInput(prefill?.amount));
+    const [amountError, setAmountError] = useState(false);
+    const [description, setDescription] = useState(prefill?.description ?? "");
+    const [beneficiaryId, setBeneficiaryId] = useState(prefill?.beneficiary_id ?? "");
+    const [accountId, setAccountId] = useState(prefill?.account_id ?? "");
+    const [payerId, setPayerId] = useState(prefill?.payer_id || member?.id || "");
+    const [categoryId, setCategoryId] = useState(prefill?.category_id ?? "");
+    const [date, setDate] = useState(prefill?.date || todayISO());
+    const [isRecurring, setIsRecurring] = useState(!isEditMode && initialIsRecurring && (prefill?.type ?? "expense") === "expense");
+    const [quotaMode, setQuotaMode] = useState(false);
     const [showSuggestions, setShowSuggestions] = useState(false);
+    const [showAllCats, setShowAllCats] = useState(false);
+    const [saving, setSaving] = useState(false);
+    const [confirmDelete, setConfirmDelete] = useState(false);
+    const [deleting, setDeleting] = useState(false);
 
-    const isEditMode = !!transactionToEdit;
-
+    // ---- Caricamento dati ----
     useEffect(() => {
-        async function fetchData() {
-            if (!member?.family_id) return;
+        const familyId = member?.family_id;
+        const activeId = member?.id;
+        if (!familyId) return;
+        let cancelled = false;
+        (async () => {
+            const [m, c, a, h] = await Promise.all([
+                supabase.from("family_members").select("*").eq("family_id", familyId).order("name"),
+                supabase.from("categories").select("*").eq("family_id", familyId).order("name"),
+                supabase.from("accounts").select("*").eq("family_id", familyId).order("name"),
+                supabase.from("transactions")
+                    .select("description, amount, type, category_id, account_id, beneficiary_id, payer_id, date")
+                    .eq("family_id", familyId)
+                    .order("created_at", { ascending: false })
+                    .limit(300),
+            ]);
+            if (cancelled) return;
+            const err = m.error || c.error || a.error || h.error;
+            if (err) toast("Impossibile caricare i dati: " + err.message, "error");
 
-            const { data: m } = await supabase.from("family_members").select("*").eq("family_id", member.family_id).order("name");
-            const { data: c } = await supabase.from("categories").select("*").eq("family_id", member.family_id).order("name");
-            const { data: a } = await supabase.from("accounts").select("*").eq("family_id", member.family_id).order("name");
-            const { data: txs } = await supabase.from("transactions").select("description, category_id, type").eq("family_id", member.family_id).order('created_at', { ascending: false }).limit(100);
+            const mems = (m.data ?? []) as FamilyMember[];
+            const accs = (a.data ?? []) as Account[];
+            const hist = (h.data ?? []) as HistoryRow[];
+            setMembers(mems);
+            setCategories((c.data ?? []) as Category[]);
+            setAccounts(accs);
+            setHistory(hist);
 
-            if (m) setMembers(m);
-            if (c) setCategories(c);
-            if (a) {
-                setAccounts(a);
-                // Only set default account if NOT in edit mode
-                if (a.length > 0 && !isEditMode) setAccountId(a[0].id);
-            }
-            if (txs) setAllTransactions(txs);
-
-            // Only set default payer if NOT in edit mode
-            if (!isEditMode) {
-                if (member.id) {
-                    setPayerId(member.id);
-                } else if (m?.length) {
-                    const firstParent = m.find(member => member.role === 'parent');
-                    setPayerId(firstParent ? firstParent.id : m[0].id);
+            const init = initialRef.current;
+            if (!init?.account_id) {
+                // Default: l'ultimo conto usato da questo profilo, altrimenti il conto comune.
+                const lastOwn = hist.find(t => t.payer_id === activeId && t.type === (init?.type ?? "expense") && accs.some(x => x.id === t.account_id));
+                const acc = accs.find(x => x.id === lastOwn?.account_id) ?? accs.find(isJointAccount) ?? accs[0];
+                if (acc) {
+                    setAccountId(acc.id);
+                    setPayerId(derivePayer(acc, mems, activeId));
                 }
+            } else if (!init.payer_id) {
+                const acc = accs.find(x => x.id === init.account_id);
+                setPayerId(derivePayer(acc, mems, activeId));
             }
-        }
-        fetchData();
-    }, [member?.family_id, member?.id]);
+            setLoaded(true);
+        })();
+        return () => { cancelled = true; };
+    }, [member?.family_id, member?.id, toast]);
 
-    // Pre-populate fields when editing
-    useEffect(() => {
-        if (transactionToEdit) {
-            setAmount(transactionToEdit.amount.toString());
-            setDescription(transactionToEdit.description || "");
-            setType(transactionToEdit.type);
-            setCategoryId(transactionToEdit.category_id || "");
-            setPayerId(transactionToEdit.payer_id || "");
-            setBeneficiaryId(transactionToEdit.beneficiary_id || "");
-            setAccountId(transactionToEdit.account_id || "");
-            setDate(transactionToEdit.date);
-            // Don't allow recurring toggle in edit mode
-            setIsRecurring(false);
-        }
-    }, [transactionToEdit]);
+    // ---- Derivati ----
+    const parents = useMemo(() => parentsOf(members), [members]);
+    const dependents = useMemo(() => members.filter(m => m.role !== "parent"), [members]);
+    const sortedAccounts = useMemo(() => sortAccounts(accounts), [accounts]);
+    const selectedAccount = accounts.find(a => a.id === accountId);
+    const selectedCategory = categories.find(c => c.id === categoryId);
+    const payer = members.find(m => m.id === payerId);
+    const nameOf = (id: string | null | undefined) => members.find(m => m.id === id)?.name ?? "";
 
-    // 1. Sync Payer based on Account (Primary Logic) - DISABLED in edit mode
-    useEffect(() => {
-        if (isEditMode) return; // Skip auto-sync in edit mode
-        if (accountId && accounts.length > 0) {
-            const account = accounts.find(a => a.id === accountId);
-            if (account) {
-                if (account.owner_id) {
-                    // Personal account: Payer is the owner
-                    setPayerId(account.owner_id);
-                } else {
-                    // Joint account: Payer is the current member
-                    if (member?.id) {
-                        setPayerId(member.id);
-                    } else {
-                        const firstParent = members.find(m => m.role === 'parent');
-                        if (firstParent) setPayerId(firstParent.id);
-                    }
-                }
-            }
-        }
-    }, [accountId, accounts, members, member?.id, isEditMode]);
+    const usage = useMemo(() => {
+        const map = new Map<string, number>();
+        history.forEach(t => t.category_id && map.set(t.category_id, (map.get(t.category_id) ?? 0) + 1));
+        return map;
+    }, [history]);
 
-    // 2. Automate beneficiary for Joint account income - DISABLED in edit mode
-    useEffect(() => {
-        if (isEditMode) return; // Skip auto-sync in edit mode
-        if (type === 'income' && accountId) {
-            const account = accounts.find(a => a.id === accountId);
-            if (account && account.owner_id === null) {
-                setBeneficiaryId(""); // Family / Comune
-            }
-        }
-    }, [accountId, type, accounts, isEditMode]);
+    const categoryChoices = useMemo(() => {
+        const list = categories
+            .filter(c => c.type === type && (!isGiroCategory(c) || c.id === categoryId))
+            .sort((a, b) => (usage.get(b.id) ?? 0) - (usage.get(a.id) ?? 0) || a.name.localeCompare(b.name));
+        const altro = list.find(c => c.name.trim().toLowerCase() === "altro");
+        return { list: list.filter(c => c !== altro), altro };
+    }, [categories, type, categoryId, usage]);
 
-    // 3. Automate beneficiary for Salary category - DISABLED in edit mode
-    useEffect(() => {
-        if (isEditMode) return; // Skip auto-sync in edit mode
-        if (type === 'income' && categoryId) {
-            const cat = categories.find(c => c.id === categoryId);
-            if (cat && (cat.name.toLowerCase().includes('stipendio') || cat.name.toLowerCase().includes('salario'))) {
-                setBeneficiaryId(payerId);
-            }
-        }
-    }, [categoryId, type, payerId, categories, isEditMode]);
-
-    const handleSubmit = async (e: React.FormEvent) => {
-        e.preventDefault();
-        setLoading(false); // Reset just in case
-
-        const isTransfer = categories.find(c => c.id === categoryId)?.name.toLowerCase().includes('giroconto');
-
-        setLoading(true);
-
-        if (isEditMode && transactionToEdit) {
-            // UPDATE existing transaction
-            const { error } = await supabase
-                .from("transactions")
-                .update({
-                    amount: parseFloat(amount),
-                    description,
-                    type,
-                    category_id: categoryId || null,
-                    payer_id: payerId,
-                    beneficiary_id: beneficiaryId || null,
-                    account_id: accountId || null,
-                    date
-                })
-                .eq("id", transactionToEdit.id);
-
-            if (error) {
-                alert("Errore: " + error.message);
-            } else {
-                onSuccess();
-                onClose();
-            }
-        } else {
-            // INSERT new transaction(s)
-            const transactionsToInsert = [];
-
-            // Primary Transaction
-            transactionsToInsert.push({
-                amount: parseFloat(amount),
-                description,
-                type,
-                category_id: categoryId || null,
-                payer_id: payerId,
-                beneficiary_id: beneficiaryId || null,
-                account_id: accountId || null,
-                family_id: member?.family_id,
-                date
-            });
-
-            // If it's a transfer and we have an account selected, we might want a counter-transaction
-            // Special case: Quota 600€ - It's a transfer from Personal to Shared
-            if (description === 'Quota Mensile Fideuram' && type === 'income') {
-                const personalAccount = accounts.find(a => a.owner_id === payerId);
-                const giroCategoryExpense = categories.find(c => c.name.toLowerCase().includes('giroconto') && c.type === 'expense');
-
-                if (personalAccount && giroCategoryExpense) {
-                    transactionsToInsert.push({
-                        amount: parseFloat(amount),
-                        description: `Uscita Quota: ${description}`,
-                        type: 'expense',
-                        category_id: giroCategoryExpense.id,
-                        payer_id: payerId,
-                        beneficiary_id: null,
-                        account_id: personalAccount.id,
-                        family_id: member?.family_id,
-                        date
-                    });
-                }
-            }
-
-            const { error } = await supabase.from("transactions").insert(transactionsToInsert);
-
-            if (error) {
-                alert("Errore: " + error.message);
-            } else {
-                // If recurring... (only for the first one usually)
-                if (isRecurring) {
-                    await supabase.from("fixed_items").insert({
-                        amount: parseFloat(amount),
-                        description,
-                        type,
-                        category_id: categoryId || null,
-                        payer_id: payerId,
-                        beneficiary_id: beneficiaryId || null,
-                        account_id: accountId || null,
-                        family_id: member?.family_id,
-                        frequency: 'monthly',
-                        active: true,
-                        next_generation_date: date // Use the selected date as the first anchor
-                    });
-                }
-                onSuccess();
-                onClose();
-            }
-        }
-        setLoading(false);
-    };
-
-    const filteredCategories = useMemo(() => {
-        const cats = categories.filter(c => c.type === type);
-        // Rule: Children can only have 'Regalo' for income
-        const selectedPayer = members.find(m => m.id === payerId);
-        if (type === 'income' && selectedPayer?.role === 'child') {
-            return cats.filter(c => c.name.toLowerCase().includes('regalo'));
-        }
-        return cats;
-    }, [categories, type, payerId, members]);
-
-    const handleQuickIncome = (incomeType: 'stipendio' | 'quota' | 'bonus') => {
-        setType('income');
-        if (incomeType === 'stipendio') {
-            const cat = categories.find(c => c.name.toLowerCase().includes('stipendio') || c.name.toLowerCase().includes('salario'));
-            if (cat) setCategoryId(cat.id);
-            setDescription('Stipendio Mensile');
-            // Salary is for the person who earns it
-            setBeneficiaryId(payerId);
-        } else if (incomeType === 'quota') {
-            setAmount('600');
-            setDescription('Quota Mensile Fideuram');
-            const fideuramAcct = accounts.find(a =>
-                a.name.toLowerCase().includes('fideuram') ||
-                a.name.toLowerCase().includes('condiviso')
-            );
-            if (fideuramAcct) setAccountId(fideuramAcct.id);
-            const cat = categories.find(c => c.name.toLowerCase().includes('giroconto') || c.name.toLowerCase().includes('apporto'));
-            if (cat) setCategoryId(cat.id);
-        } else if (incomeType === 'bonus') {
-            setDescription('Assegno Unico / Bonus');
-            const fideuramAcct = accounts.find(a =>
-                a.name.toLowerCase().includes('fideuram') ||
-                a.name.toLowerCase().includes('condiviso')
-            );
-            if (fideuramAcct) setAccountId(fideuramAcct.id);
-            const cat = categories.find(c => c.name.toLowerCase().includes('bonus') || c.name.toLowerCase().includes('assegno'));
-            if (cat) setCategoryId(cat.id);
-        }
-    };
+    const visibleCategories = useMemo(() => {
+        const { list } = categoryChoices;
+        if (showAllCats || list.length <= CATS_COLLAPSED) return list;
+        const top = list.slice(0, CATS_COLLAPSED);
+        const sel = list.find(c => c.id === categoryId);
+        return sel && !top.includes(sel) ? [...top, sel] : top;
+    }, [categoryChoices, showAllCats, categoryId]);
 
     const suggestions = useMemo(() => {
-        if (description.length < 2) return [];
-        const unique = new Set();
-        return allTransactions
-            .filter(t => t.description?.toLowerCase().includes(description.toLowerCase()))
-            .filter(t => {
-                if (unique.has(t.description.toLowerCase())) return false;
-                unique.add(t.description.toLowerCase());
-                return true;
-            })
-            .slice(0, 5);
-    }, [description, allTransactions]);
+        const q = description.trim().toLowerCase();
+        if (isEditMode || q.length < 2) return [];
+        const seen = new Set<string>();
+        const out: HistoryRow[] = [];
+        for (const t of history) {
+            const d = t.description?.trim();
+            if (!d) continue;
+            const key = d.toLowerCase();
+            if (!key.includes(q) || seen.has(key)) continue;
+            seen.add(key);
+            out.push(t);
+            if (out.length >= 5) break;
+        }
+        return out;
+    }, [description, history, isEditMode]);
 
-    const selectSuggestion = (s: any) => {
-        setDescription(s.description);
-        if (s.category_id) setCategoryId(s.category_id);
-        if (s.type) setType(s.type);
+    /** Combinazione fuori dallo scope famiglia (spesa per sé da conto personale, entrata su conto personale). */
+    const isPersonal = useMemo(() => {
+        if (!loaded || !selectedAccount) return false;
+        const fake = {
+            type,
+            payer_id: payerId,
+            beneficiary_id: beneficiaryId || null,
+            description,
+            accounts: selectedAccount,
+            categories: selectedCategory,
+        } as unknown as Transaction;
+        return classify(fake, members) === "personal";
+    }, [loaded, type, payerId, beneficiaryId, description, selectedAccount, selectedCategory, members]);
+
+    const showPayerChips = !!selectedAccount && isJointAccount(selectedAccount) && parents.length > 1;
+    const showBeneficiary = type === "expense" || !!beneficiaryId;
+    const otherAdults = parents.filter(p => p.id !== payerId);
+    const selfBeneficiary = beneficiaryId && beneficiaryId === payerId ? members.find(m => m.id === beneficiaryId) : undefined;
+    const extraBeneficiary = beneficiaryId && !selfBeneficiary && !dependents.some(d => d.id === beneficiaryId) && !otherAdults.some(p => p.id === beneficiaryId)
+        ? members.find(m => m.id === beneficiaryId) : undefined;
+
+    // ---- Azioni ----
+    const changeType = (t: TransactionType) => {
+        if (t === type) return;
+        setType(t);
+        setQuotaMode(false);
+        if (selectedCategory && selectedCategory.type !== t) setCategoryId("");
+        if (t === "income") {
+            setBeneficiaryId("");
+            setIsRecurring(false);
+        }
+    };
+
+    const chooseAccount = (acc: Account) => {
+        setAccountId(acc.id);
+        setPayerId(derivePayer(acc, members, isJointAccount(acc) && parents.some(p => p.id === payerId) ? payerId : member?.id));
+    };
+
+    const applySuggestion = (h: HistoryRow) => {
+        setDescription(h.description ?? "");
+        setType(h.type);
+        setCategoryId(h.category_id ?? "");
+        const acc = accounts.find(a => a.id === h.account_id);
+        if (acc) {
+            setAccountId(acc.id);
+            setPayerId(derivePayer(acc, members, member?.id));
+        }
+        setBeneficiaryId(h.beneficiary_id ?? "");
+        setAmount(amountToInput(h.amount));
+        setAmountError(false);
+        setQuotaMode(false);
+        if (h.type === "income") setIsRecurring(false);
         setShowSuggestions(false);
     };
-    // Only parents can be payers for income (usually)
-    const possiblePayers = members;
+
+    const applyQuickIncome = (kind: "quota" | "assegno" | "rimborso") => {
+        setType("income");
+        setBeneficiaryId("");
+        setIsRecurring(false);
+        const joint = accounts.find(isJointAccount);
+        if (joint) {
+            setAccountId(joint.id);
+            setPayerId(derivePayer(joint, members, parents.some(p => p.id === payerId) ? payerId : member?.id));
+        }
+        const incomeCat = (re: RegExp) => categories.find(c => c.type === "income" && re.test(c.name.toLowerCase()));
+        if (kind === "quota") {
+            setAmount("600");
+            setAmountError(false);
+            setDescription(QUOTA_DESCRIPTION);
+            setCategoryId(incomeCat(/giroconto/)?.id ?? "");
+            setQuotaMode(true);
+        } else if (kind === "assegno") {
+            setDescription("Assegno unico INPS");
+            setCategoryId(incomeCat(/assegno|inps|bonus/)?.id ?? "");
+            setQuotaMode(false);
+        } else {
+            setDescription("Rimborso");
+            setCategoryId(incomeCat(/rimbors/)?.id ?? "");
+            setQuotaMode(false);
+        }
+    };
+
+    const handleSave = async (e?: React.FormEvent) => {
+        e?.preventDefault();
+        if (saving) return;
+        const value = parseAmount(amount);
+        if (!(value > 0)) {
+            setAmountError(true);
+            toast("Inserisci un importo maggiore di zero", "error");
+            return;
+        }
+        const familyId = member?.family_id;
+        if (!familyId) return toast("Profilo non selezionato", "error");
+        if (!accountId) return toast("Scegli il conto", "error");
+        if (!payerId) return toast("Scegli chi paga", "error");
+        if (!date) return toast("Scegli la data", "error");
+
+        const amountValue = Math.round(value * 100) / 100;
+        const catId = categoryId || categoryChoices.altro?.id || null;
+        const catName = categories.find(c => c.id === catId)?.name;
+        const row = {
+            amount: amountValue,
+            description: description.trim() || catName || (type === "income" ? "Entrata" : "Spesa"),
+            type,
+            category_id: catId,
+            payer_id: payerId,
+            beneficiary_id: beneficiaryId || null,
+            account_id: accountId,
+            date,
+        };
+
+        setSaving(true);
+        try {
+            if (isEditMode && prefill) {
+                const { error } = await supabase.from("transactions").update(row).eq("id", prefill.id);
+                if (error) throw error;
+                toast("Movimento aggiornato", "success");
+            } else {
+                const rows: (typeof row & { family_id: string })[] = [{ ...row, family_id: familyId }];
+                const isQuota = type === "income" && isJointAccount(selectedAccount) && (quotaMode || isGiroCategory(selectedCategory));
+                if (isQuota) {
+                    // Giroconto: la quota esce dal conto personale di chi la versa.
+                    const personal = accounts.find(a => a.owner_id === payerId && !isMealVoucherAccount(a));
+                    const giroExpense = categories.find(c => c.type === "expense" && isGiroCategory(c));
+                    if (personal && giroExpense) {
+                        rows.push({
+                            ...row,
+                            description: `Uscita Quota: ${row.description}`,
+                            type: "expense",
+                            category_id: giroExpense.id,
+                            beneficiary_id: null,
+                            account_id: personal.id,
+                            family_id: familyId,
+                        });
+                    } else {
+                        toast("Quota registrata solo sul conto comune (manca il conto personale o la categoria Giroconto)", "info");
+                    }
+                }
+                const { error } = await supabase.from("transactions").insert(rows);
+                if (error) throw error;
+
+                if (isRecurring && type === "expense") {
+                    const { error: fxErr } = await supabase.from("fixed_items").insert({
+                        ...row,
+                        family_id: familyId,
+                        frequency: "monthly",
+                        active: true,
+                        next_generation_date: date,
+                    });
+                    if (fxErr) toast("Movimento salvato, ma la ricorrenza non è stata creata: " + fxErr.message, "error");
+                }
+                toast(isQuota ? "Quota registrata" : "Movimento salvato", "success");
+            }
+            window.dispatchEvent(new CustomEvent("transactions-changed"));
+            onSuccess();
+            onClose();
+        } catch (err) {
+            toast("Errore nel salvataggio: " + errMsg(err), "error");
+        } finally {
+            setSaving(false);
+        }
+    };
+
+    const handleDelete = async () => {
+        if (!prefill?.id) return;
+        setDeleting(true);
+        const { error } = await supabase.from("transactions").delete().eq("id", prefill.id);
+        setDeleting(false);
+        if (error) {
+            toast("Impossibile eliminare: " + error.message, "error");
+            return;
+        }
+        setConfirmDelete(false);
+        toast("Movimento eliminato", "success");
+        window.dispatchEvent(new CustomEvent("transactions-changed"));
+        onSuccess();
+        onClose();
+    };
+
+    // ---- UI ----
+    const yesterday = format(subDays(new Date(), 1), "yyyy-MM-dd");
+    const today = todayISO();
+    const chip = (active: boolean, extra = "") => `chip min-h-11 ${active ? "chip-active" : ""} ${extra}`;
+
+    const footer = (
+        <div className="flex gap-3">
+            {isEditMode && (
+                <button type="button" onClick={() => setConfirmDelete(true)} disabled={saving}
+                    className="btn-secondary text-rose-600 px-4" aria-label="Elimina movimento">
+                    <Trash2 size={18} /> Elimina
+                </button>
+            )}
+            <button type="submit" form="tx-form" disabled={saving || !loaded}
+                className={`btn-primary flex-1 ${type === "income" ? "bg-emerald-600 hover:bg-emerald-700" : ""}`}>
+                {saving ? "Salvataggio…" : isEditMode ? "Salva modifiche" : "Salva"}
+            </button>
+        </div>
+    );
 
     return (
-        <div className="fixed inset-0 z-50 flex items-center justify-center md:p-4 bg-slate-900/60 backdrop-blur-md">
-            <div className="bg-white w-full h-full md:h-auto md:max-w-2xl p-6 md:p-8 md:rounded-[2rem] shadow-2xl animate-fade-in-up border border-white relative overflow-y-auto md:overflow-hidden">
-                {/* Decorative background element */}
-                <div className="absolute -top-24 -right-24 w-48 h-48 bg-indigo-50 rounded-full blur-3xl opacity-50"></div>
-
-                <div className="flex justify-between items-center mb-8 relative">
-                    <div>
-                        <h2 className="text-2xl font-black text-slate-900 tracking-tight">{isEditMode ? "Modifica Operazione" : "Nuova Operazione"}</h2>
-                        <p className="text-slate-400 text-sm font-medium">{isEditMode ? "Modifica i dettagli dell'operazione." : "Aggiungi un'entrata o un'uscita al budget."}</p>
-                    </div>
-                    <button
-                        onClick={onClose}
-                        className="w-10 h-10 flex items-center justify-center rounded-xl bg-slate-50 text-slate-400 hover:text-slate-600 hover:bg-slate-100 transition-all border border-slate-100"
-                    >
-                        <X size={20} />
-                    </button>
-                </div>
-
-                <form onSubmit={handleSubmit} className="space-y-8 relative">
-                    {/* Toggle Switch */}
-                    <div className="flex p-1.5 bg-slate-100/50 rounded-2xl border border-slate-100">
-                        <button
-                            type="button"
-                            onClick={() => setType("expense")}
-                            className={`flex-1 py-3 text-sm font-extrabold rounded-xl transition-all flex items-center justify-center gap-2 ${type === "expense" ? "bg-white text-rose-500 shadow-sm" : "text-slate-400 hover:text-slate-600"
-                                }`}
-                        >
-                            <TrendingDown size={16} /> Spesa
+        <>
+            <Sheet open onClose={onClose} title={isEditMode ? "Modifica movimento" : "Nuovo movimento"} footer={footer}>
+                <form id="tx-form" onSubmit={handleSave} className="space-y-5 pt-1" noValidate>
+                    {/* Tipo */}
+                    <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-2xl" role="radiogroup" aria-label="Tipo di movimento">
+                        <button type="button" role="radio" aria-checked={type === "expense"} onClick={() => changeType("expense")}
+                            className={`min-h-11 rounded-xl text-[15px] font-bold flex items-center justify-center gap-2 transition ${type === "expense" ? "bg-white text-rose-600 shadow-sm" : "text-slate-500"}`}>
+                            <TrendingDown size={18} /> Spesa
                         </button>
-                        <button
-                            type="button"
-                            onClick={() => setType("income")}
-                            className={`flex-1 py-3 text-sm font-extrabold rounded-xl transition-all flex items-center justify-center gap-2 ${type === "income" ? "bg-white text-emerald-600 shadow-sm" : "text-slate-400 hover:text-slate-600"
-                                }`}
-                        >
-                            <TrendingUp size={16} /> Entrata
+                        <button type="button" role="radio" aria-checked={type === "income"} onClick={() => changeType("income")}
+                            className={`min-h-11 rounded-xl text-[15px] font-bold flex items-center justify-center gap-2 transition ${type === "income" ? "bg-white text-emerald-600 shadow-sm" : "text-slate-500"}`}>
+                            <TrendingUp size={18} /> Entrata
                         </button>
                     </div>
 
-                    {type === 'income' && (
-                        <div className="flex flex-wrap gap-2 animate-in fade-in slide-in-from-top-1">
-                            <button type="button" onClick={() => handleQuickIncome('stipendio')} className="px-3 py-1.5 bg-emerald-50 text-emerald-600 rounded-lg text-[10px] font-black uppercase tracking-widest hover:bg-emerald-100 transition-all border border-emerald-100/50">Stipendio</button>
-                            <button type="button" onClick={() => handleQuickIncome('quota')} className="px-3 py-1.5 bg-indigo-50 text-indigo-600 rounded-lg text-[10px] font-black uppercase tracking-widest hover:bg-indigo-100 transition-all border border-indigo-100/50">Quota 600€</button>
-                            <button type="button" onClick={() => handleQuickIncome('bonus')} className="px-3 py-1.5 bg-amber-50 text-amber-600 rounded-lg text-[10px] font-black uppercase tracking-widest hover:bg-amber-100 transition-all border border-amber-100/50">INPS / Bonus</button>
+                    {/* Scorciatoie entrate */}
+                    {type === "income" && !isEditMode && (
+                        <div className="flex gap-2 overflow-x-auto no-scrollbar -mx-5 px-5">
+                            <button type="button" onClick={() => applyQuickIncome("quota")} className={chip(quotaMode)}>Quota 600 €</button>
+                            <button type="button" onClick={() => applyQuickIncome("assegno")} className={chip(false)}>Assegno unico / INPS</button>
+                            <button type="button" onClick={() => applyQuickIncome("rimborso")} className={chip(false)}>Rimborso</button>
                         </div>
                     )}
 
-                    <div className="space-y-6">
-                        {/* Amount - Hero Input */}
-                        <div className="relative group">
-                            <label className="block text-[10px] font-black uppercase tracking-widest text-slate-400 mb-2 ml-1">Importo (€)</label>
-                            <div className="relative">
-                                <div className="absolute left-6 top-1/2 -translate-y-1/2 text-slate-300 group-focus-within:text-indigo-500 transition-colors">
-                                    <Euro size={32} />
-                                </div>
-                                <input
-                                    type="number"
-                                    step="0.01"
-                                    required
-                                    value={amount}
-                                    onChange={(e) => setAmount(e.target.value)}
-                                    className="w-full bg-slate-50 border-2 border-slate-50 rounded-[1.5rem] py-8 pl-18 pr-6 text-4xl font-black text-slate-900 focus:bg-white focus:border-indigo-100 focus:ring-4 focus:ring-indigo-50/50 outline-none transition-all placeholder:text-slate-200"
-                                    placeholder="0.00"
-                                    autoFocus
-                                />
-                            </div>
+                    {/* Importo */}
+                    <div>
+                        <label htmlFor="tx-amount" className="field-label">Importo</label>
+                        <div className={`flex items-center gap-2 rounded-2xl border px-4 bg-slate-50 focus-within:bg-white focus-within:ring-4 transition ${amountError ? "border-rose-400 focus-within:ring-rose-100" : "border-slate-200 focus-within:border-indigo-400 focus-within:ring-indigo-100"}`}>
+                            <span className="text-3xl font-extrabold text-slate-400">€</span>
+                            <input
+                                id="tx-amount"
+                                type="text"
+                                inputMode="decimal"
+                                autoComplete="off"
+                                enterKeyHint="next"
+                                autoFocus={!isEditMode}
+                                placeholder="0,00"
+                                value={amount}
+                                onChange={e => { setAmount(sanitizeAmountInput(e.target.value)); setAmountError(false); }}
+                                aria-invalid={amountError}
+                                className={`w-full min-w-0 bg-transparent py-4 text-4xl font-extrabold tracking-tight outline-none placeholder:text-slate-300 ${type === "income" ? "text-emerald-700" : "text-slate-900"}`}
+                            />
                         </div>
+                        {amountError && <p className="text-sm font-semibold text-rose-600 mt-1.5">L&apos;importo deve essere maggiore di zero.</p>}
+                    </div>
 
-                        {/* Details Grid */}
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
-                            <div className="space-y-1.5">
-                                <label className="text-[10px] font-black uppercase tracking-widest text-slate-400 ml-1">Descrizione</label>
-                                <div className="relative">
-                                    <FileText size={16} className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-300" />
-                                    <input
-                                        type="text"
-                                        value={description}
-                                        onChange={(e) => {
-                                            setDescription(e.target.value);
-                                            setShowSuggestions(true);
-                                        }}
-                                        onFocus={() => setShowSuggestions(true)}
-                                        className="w-full bg-slate-50 border border-slate-50 rounded-xl p-4 pl-11 text-slate-800 font-bold focus:bg-white focus:border-indigo-100 outline-none transition-all placeholder:text-slate-300 text-sm"
-                                        placeholder="Cosa hai comprato?"
-                                    />
-                                    {showSuggestions && suggestions.length > 0 && (
-                                        <div className="absolute top-full left-0 right-0 mt-2 bg-white rounded-2xl shadow-2xl border border-slate-100 z-50 overflow-hidden animate-in fade-in slide-in-from-top-2">
-                                            {suggestions.map((s: any, idx: number) => (
-                                                <button
-                                                    key={idx}
-                                                    type="button"
-                                                    onClick={() => selectSuggestion(s)}
-                                                    className="w-full flex items-center justify-between p-4 hover:bg-slate-50 transition-all text-left border-b border-slate-50 last:border-0"
-                                                >
-                                                    <div className="flex items-center gap-3">
-                                                        <Search size={14} className="text-slate-300" />
-                                                        <span className="text-sm font-black text-slate-700">{s.description}</span>
-                                                    </div>
-                                                    <span className="text-[10px] font-black text-indigo-400 uppercase tracking-widest bg-indigo-50 px-2 py-1 rounded-lg">Recente</span>
-                                                </button>
-                                            ))}
-                                        </div>
-                                    )}
-                                </div>
-                            </div>
-
-                            <div className="space-y-1.5 md:col-span-2">
-                                <label className="text-[10px] font-black uppercase tracking-widest text-slate-400 ml-1">
-                                    {type === 'expense' ? 'Conto e Pagatore (Da dove escono?)' : 'Conto e Membro (Dove entrano?)'}
-                                </label>
-                                <div className="relative">
-                                    <Euro size={16} className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-300" />
-                                    <select
-                                        value={accountId}
-                                        onChange={(e) => setAccountId(e.target.value)}
-                                        className="w-full bg-slate-50 border border-slate-50 rounded-xl p-4 pl-11 text-slate-800 font-bold outline-none focus:bg-white focus:border-indigo-100 appearance-none cursor-pointer text-sm shadow-sm hover:bg-white transition-all"
-                                    >
-                                        {accounts.map(a => {
-                                            const owner = members.find(m => m.id === a.owner_id);
-                                            // Mapping names for display as requested
-                                            let displayName = a.name;
-                                            if (a.name === 'C/C Fabio') displayName = 'Fabio';
-                                            if (a.name === 'C/C Giulia') displayName = 'Giulia';
-                                            if (a.name === 'Fideuram Cointestato') displayName = 'Fideuram condiviso';
-                                            if (a.name === 'Buoni Pasto Fabio') displayName = 'Buoni pasto Fabio';
-
-                                            // Fallback for custom user requests if DB names already changed
-                                            if (a.name === 'Fabio') displayName = 'Fabio';
-                                            if (a.name === 'Giulia') displayName = 'Giulia';
-                                            if (a.name === 'Fideuram condiviso') displayName = 'Fideuram condiviso';
-                                            if (a.name === 'Buoni pasto Fabio') displayName = 'Buoni pasto Fabio';
-
-                                            return (
-                                                <option key={a.id} value={a.id}>
-                                                    {displayName}
-                                                </option>
-                                            );
-                                        })}
-                                    </select>
-                                    <div className="absolute right-4 top-1/2 -translate-y-1/2 pointer-events-none text-slate-300">
-                                        <Sparkles size={14} className="animate-pulse" />
-                                    </div>
-                                </div>
-                            </div>
-
-                            <div className="space-y-1.5">
-                                <label className="text-[10px] font-black uppercase tracking-widest text-slate-400 ml-1">Beneficiario (Per chi è?)</label>
-                                <div className="relative">
-                                    <User size={16} className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-300" />
-                                    {accounts.find(a => a.id === accountId)?.owner_id === null && type === 'income' ? (
-                                        <div className="w-full bg-indigo-50/50 border border-indigo-100 rounded-xl p-4 pl-11 text-indigo-600 font-black text-xs uppercase tracking-widest flex items-center gap-2">
-                                            <Sparkles size={14} /> Automatico (Famiglia)
-                                        </div>
-                                    ) : (
-                                        <select
-                                            value={beneficiaryId}
-                                            onChange={(e) => setBeneficiaryId(e.target.value)}
-                                            className="w-full bg-slate-50 border border-slate-50 rounded-xl p-4 pl-11 text-slate-800 font-bold outline-none focus:bg-white focus:border-indigo-100 appearance-none cursor-pointer text-sm"
-                                        >
-                                            <option value="">Tutta la Famiglia</option>
-                                            {members.map(m => <option key={m.id} value={m.id}>{m.name}</option>)}
-                                        </select>
-                                    )}
-                                </div>
-                            </div>
-
-
-                            <div className="space-y-1.5">
-                                <label className="text-[10px] font-black uppercase tracking-widest text-slate-400 ml-1">Categoria</label>
-                                <div className="relative">
-                                    <Tag size={16} className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-300" />
-                                    <select
-                                        value={categoryId}
-                                        onChange={(e) => setCategoryId(e.target.value)}
-                                        className="w-full bg-slate-50 border border-slate-50 rounded-xl p-4 pl-11 text-slate-800 font-bold outline-none focus:bg-white focus:border-indigo-100 appearance-none cursor-pointer text-sm"
-                                    >
-                                        <option value="">Altro</option>
-                                        {filteredCategories.map(c => <option key={c.id} value={c.id}>{c.name}</option>)}
-                                    </select>
-                                </div>
-                            </div>
-
-                            <div className="space-y-1.5">
-                                <label className="text-[10px] font-black uppercase tracking-widest text-slate-400 ml-1">Data</label>
-                                <div className="relative">
-                                    <CalendarIcon size={16} className="absolute left-4 top-1/2 -translate-y-1/2 text-slate-300" />
-                                    <input
-                                        type="date"
-                                        value={date}
-                                        onChange={(e) => setDate(e.target.value)}
-                                        className="w-full bg-slate-50 border border-slate-50 rounded-xl p-4 pl-11 text-slate-800 font-bold outline-none focus:bg-white focus:border-indigo-100 text-sm"
-                                    />
-                                </div>
-                            </div>
-                        </div>
-
-                        {/* Recurring Checkbox - disabled in edit mode */}
-                        {type === 'expense' && !isEditMode && (
-                            <div className="flex items-center gap-3 p-4 bg-slate-50 rounded-2xl border border-slate-100 cursor-pointer hover:bg-slate-100 transition-all" onClick={() => setIsRecurring(!isRecurring)}>
-                                <div className={`w-6 h-6 rounded-lg border-2 flex items-center justify-center transition-all ${isRecurring ? 'bg-indigo-600 border-indigo-600' : 'bg-white border-slate-200'}`}>
-                                    {isRecurring && <Plus size={14} className="text-white" />}
-                                </div>
-                                <div className="flex-1">
-                                    <p className="text-sm font-black text-slate-800">Spesa ricorrente</p>
-                                    <p className="text-[10px] font-bold text-slate-400">Verrà salvata come modello per i mesi futuri.</p>
-                                </div>
-                            </div>
+                    {/* Descrizione + suggerimenti */}
+                    <div>
+                        <label htmlFor="tx-desc" className="field-label">Descrizione</label>
+                        <input
+                            id="tx-desc"
+                            type="text"
+                            autoComplete="off"
+                            enterKeyHint="done"
+                            value={description}
+                            placeholder={type === "income" ? "Es. Assegno unico" : "Es. Spesa Esselunga"}
+                            onChange={e => { setDescription(e.target.value); setShowSuggestions(true); setQuotaMode(false); }}
+                            onFocus={() => setShowSuggestions(true)}
+                            className="field"
+                        />
+                        {showSuggestions && suggestions.length > 0 && (
+                            <ul className="mt-2 rounded-2xl border border-slate-200 divide-y divide-slate-100 overflow-hidden bg-white">
+                                {suggestions.map(s => (
+                                    <li key={s.description}>
+                                        <button type="button" onClick={() => applySuggestion(s)}
+                                            className="w-full min-h-12 flex items-center gap-3 px-4 py-2 text-left active:bg-slate-50">
+                                            <Search size={16} className="text-slate-400 shrink-0" />
+                                            <span className="flex-1 min-w-0">
+                                                <span className="block text-[15px] font-semibold text-slate-800 truncate">{s.description}</span>
+                                                <span className="block text-xs text-slate-500 truncate">
+                                                    {[categories.find(c => c.id === s.category_id)?.name, accountLabel(accounts.find(a => a.id === s.account_id)), s.beneficiary_id ? nameOf(s.beneficiary_id) : "Famiglia"].filter(Boolean).join(" · ")}
+                                                </span>
+                                            </span>
+                                            <span className={`text-sm font-bold shrink-0 ${s.type === "income" ? "text-emerald-600" : "text-slate-700"}`}>{formatEUR(s.amount)}</span>
+                                        </button>
+                                    </li>
+                                ))}
+                            </ul>
                         )}
                     </div>
 
-                    <div className="flex items-center gap-4 pt-4 relative z-10">
-                        <button
-                            type="button"
-                            onClick={onClose}
-                            className="flex-1 py-4 border border-slate-200 rounded-2xl font-bold text-slate-500 hover:bg-slate-50 hover:text-slate-600 transition-all"
-                        >
-                            Annulla
-                        </button>
-                        <button
-                            type="submit"
-                            disabled={loading}
-                            className={`flex-[2] py-4 rounded-2xl font-black text-white shadow-xl transition-all active:scale-[0.98] disabled:opacity-50 ${type === 'expense'
-                                ? 'bg-indigo-600 shadow-indigo-100 hover:bg-indigo-700'
-                                : 'bg-emerald-600 shadow-emerald-100 hover:bg-emerald-700'
-                                }`}
-                        >
-                            {loading ? "Salvataggio..." : (isEditMode ? "Aggiorna Operazione" : "Salva Operazione")}
-                        </button>
+                    {/* Per chi */}
+                    {showBeneficiary && (
+                        <div>
+                            <p className="field-label">Per chi?</p>
+                            <div className="flex flex-wrap gap-2">
+                                <button type="button" onClick={() => setBeneficiaryId("")} className={chip(!beneficiaryId)}>Famiglia</button>
+                                {dependents.map(d => (
+                                    <button key={d.id} type="button" onClick={() => setBeneficiaryId(d.id)} className={chip(beneficiaryId === d.id)}>{d.name}</button>
+                                ))}
+                                {otherAdults.map(p => (
+                                    <button key={p.id} type="button" onClick={() => setBeneficiaryId(p.id)} className={chip(beneficiaryId === p.id)}>{p.name}</button>
+                                ))}
+                                {selfBeneficiary && (
+                                    <button type="button" className={chip(true)} aria-pressed="true">{selfBeneficiary.name} (sé stesso)</button>
+                                )}
+                                {extraBeneficiary && (
+                                    <button type="button" className={chip(true)} aria-pressed="true">{extraBeneficiary.name}</button>
+                                )}
+                            </div>
+                            {payer && beneficiaryId && otherAdults.some(p => p.id === beneficiaryId) && (
+                                <p className="text-sm text-slate-500 mt-2">{payer.name} paga per {nameOf(beneficiaryId)}: entra nei pareggi.</p>
+                            )}
+                        </div>
+                    )}
+
+                    {/* Conto / chi paga */}
+                    <div>
+                        <p className="field-label">{type === "income" ? "Su quale conto?" : "Da quale conto?"}</p>
+                        <div className="flex flex-wrap gap-2">
+                            {sortedAccounts.map(a => (
+                                <button key={a.id} type="button" onClick={() => chooseAccount(a)} className={chip(accountId === a.id)}>{accountLabel(a)}</button>
+                            ))}
+                            {!loaded && <span className="text-sm text-slate-400 py-2">Caricamento…</span>}
+                        </div>
+                        {showPayerChips ? (
+                            <div className="mt-3">
+                                <p className="field-label">{type === "income" ? "Chi versa?" : "Chi paga?"}</p>
+                                <div className="flex flex-wrap gap-2">
+                                    {parents.map(p => (
+                                        <button key={p.id} type="button" onClick={() => setPayerId(p.id)} className={chip(payerId === p.id)}>{p.name}</button>
+                                    ))}
+                                </div>
+                            </div>
+                        ) : payer && (
+                            <p className="text-sm text-slate-500 mt-2">{type === "income" ? "Intestatario" : "Paga"}: <span className="font-semibold text-slate-700">{payer.name}</span></p>
+                        )}
                     </div>
+
+                    {isPersonal && (
+                        <div className="flex gap-3 rounded-2xl bg-amber-50 border border-amber-200 p-3 text-sm text-amber-800">
+                            <AlertTriangle size={18} className="shrink-0 mt-0.5" />
+                            <p>
+                                {type === "income"
+                                    ? "Le entrate su un conto personale non rientrano nei conti di famiglia. Per la quota o l'assegno unico scegli il conto comune."
+                                    : `Sembra una spesa personale di ${payer?.name ?? "un adulto"}: verrà salvata ma non comparirà nei conti di famiglia.`}
+                            </p>
+                        </div>
+                    )}
+
+                    {/* Categoria */}
+                    <div>
+                        <p className="field-label">Categoria</p>
+                        <div className="flex flex-wrap gap-2">
+                            {visibleCategories.map(c => (
+                                <button key={c.id} type="button" onClick={() => setCategoryId(c.id)} className={chip(categoryId === c.id)}>{c.name}</button>
+                            ))}
+                            <button type="button"
+                                onClick={() => setCategoryId(categoryChoices.altro?.id ?? "")}
+                                className={chip(!categoryId || categoryId === categoryChoices.altro?.id)}>
+                                Altro
+                            </button>
+                            {categoryChoices.list.length > CATS_COLLAPSED && (
+                                <button type="button" onClick={() => setShowAllCats(v => !v)} className="chip min-h-11 border-dashed text-indigo-600">
+                                    {showAllCats ? "Meno" : `Tutte (${categoryChoices.list.length})`}
+                                </button>
+                            )}
+                        </div>
+                    </div>
+
+                    {/* Data */}
+                    <div>
+                        <p className="field-label">Data</p>
+                        <div className="flex gap-2 items-center">
+                            <button type="button" onClick={() => setDate(today)} className={chip(date === today)}>Oggi</button>
+                            <button type="button" onClick={() => setDate(yesterday)} className={chip(date === yesterday)}>Ieri</button>
+                            <input type="date" aria-label="Data" value={date} onChange={e => setDate(e.target.value)}
+                                className="field flex-1 min-w-0 min-h-11 text-[15px]" />
+                        </div>
+                    </div>
+
+                    {/* Ricorrente */}
+                    {type === "expense" && !isEditMode && (
+                        <label className="flex items-center gap-3 min-h-14 rounded-2xl border border-slate-200 bg-slate-50 px-4 py-3 cursor-pointer">
+                            <Repeat size={20} className="text-slate-500 shrink-0" />
+                            <span className="flex-1">
+                                <span className="block text-[15px] font-bold text-slate-800">Ripeti ogni mese</span>
+                                <span className="block text-xs text-slate-500">La salvo anche come spesa ricorrente.</span>
+                            </span>
+                            <input type="checkbox" className="sr-only peer" checked={isRecurring} onChange={e => setIsRecurring(e.target.checked)} />
+                            <span aria-hidden className="relative w-12 h-7 rounded-full bg-slate-300 peer-checked:bg-indigo-600 transition after:absolute after:top-1 after:left-1 after:w-5 after:h-5 after:rounded-full after:bg-white after:shadow after:transition peer-checked:after:translate-x-5" />
+                        </label>
+                    )}
                 </form>
-            </div>
-        </div>
+            </Sheet>
+
+            <ConfirmSheet
+                open={confirmDelete}
+                title="Eliminare il movimento?"
+                message={prefill ? `${prefill.description || "Movimento"} · ${formatEUR(prefill.amount)}. L'operazione non si può annullare.` : undefined}
+                confirmLabel="Elimina"
+                danger
+                loading={deleting}
+                onConfirm={handleDelete}
+                onCancel={() => setConfirmDelete(false)}
+            />
+        </>
     );
 }
