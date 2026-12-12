@@ -1,63 +1,70 @@
 "use client";
 
+import { useEffect } from "react";
+import { usePathname, useRouter } from "next/navigation";
+import { Wallet } from "lucide-react";
+import { useAuth } from "@/context/AuthContext";
 import { Sidebar } from "./Sidebar";
 import { BottomNav } from "./BottomNav";
+import { GlobalAddTransaction } from "./GlobalAddTransaction";
 
 interface AppLayoutProps {
     children: React.ReactNode;
 }
 
-import { useAuth } from "@/context/AuthContext";
-import { usePathname, useRouter } from "next/navigation";
-import { useEffect } from "react";
+const PUBLIC_PAGES = ["/select-profile"];
+
+function SplashLoader() {
+    return (
+        <div className="min-h-dvh w-full flex flex-col items-center justify-center gap-5 bg-[#f1f5f9] pt-safe pb-safe">
+            <div className="relative">
+                <span className="absolute inset-0 rounded-3xl bg-indigo-400/30 animate-ping" />
+                <span className="relative w-16 h-16 rounded-3xl bg-indigo-600 text-white flex items-center justify-center shadow-xl shadow-indigo-600/25">
+                    <Wallet size={30} strokeWidth={2.5} />
+                </span>
+            </div>
+            <div className="text-center">
+                <p className="text-lg font-extrabold text-slate-900">Cashflow di Famiglia</p>
+                <p className="text-sm text-slate-500 mt-0.5">Caricamento…</p>
+            </div>
+        </div>
+    );
+}
 
 export function AppLayout({ children }: AppLayoutProps) {
     const { member, loading } = useAuth();
     const pathname = usePathname();
     const router = useRouter();
-    const isPublicPage = pathname === "/select-profile";
+    const isPublicPage = PUBLIC_PAGES.includes(pathname);
 
     useEffect(() => {
-        if (!loading) {
-            if (!member && !isPublicPage) {
-                router.push("/select-profile");
-            }
+        if (!loading && !member && !isPublicPage) {
+            router.replace("/select-profile");
         }
     }, [member, loading, isPublicPage, router]);
 
-    if (loading) {
-        return (
-            <div className="h-screen w-full flex items-center justify-center bg-[#fafafa]">
-                <div className="w-12 h-12 border-4 border-indigo-100 border-t-indigo-600 rounded-full animate-spin" />
-            </div>
-        );
-    }
+    if (loading) return <SplashLoader />;
 
-    if (isPublicPage) {
-        return <>{children}</>;
-    }
+    if (isPublicPage) return <>{children}</>;
 
-    if (!member) return null;
+    // In attesa del redirect a /select-profile
+    if (!member) return <SplashLoader />;
 
     return (
-        <div className="flex h-screen w-full bg-[#f1f5f9] overflow-hidden flex-col md:flex-row">
-            {/* Sidebar (Desktop only) */}
-            <div className="hidden md:block">
-                <Sidebar />
-            </div>
+        <div className="min-h-dvh w-full bg-[#f1f5f9]">
+            {/* Sidebar (solo desktop) */}
+            <Sidebar />
 
-            {/* Main Wrapper */}
-            <div className="flex-1 flex flex-col min-w-0 h-full md:ml-24">
-                {/* Page Content Viewport */}
-                <main className="flex-1 overflow-y-auto px-4 py-6 md:px-10 md:py-10 pb-24 md:pb-10">
-                    <div className="max-w-[1600px] mx-auto">
-                        {children}
-                    </div>
-                </main>
-            </div>
+            {/* Contenuto: su mobile scrolla il body (niente h-screen/overflow-hidden, che rompono iOS) */}
+            <main className="md:ml-24 px-4 md:px-10 pt-[calc(env(safe-area-inset-top)+1rem)] md:pt-10 pb-[calc(env(safe-area-inset-bottom)+6.5rem)] md:pb-10">
+                <div className="max-w-[1600px] mx-auto">{children}</div>
+            </main>
 
-            {/* Bottom Nav (Mobile only) */}
+            {/* Bottom nav (solo mobile) */}
             <BottomNav />
+
+            {/* Form "Nuova operazione" globale (aperto dal "+") */}
+            <GlobalAddTransaction />
         </div>
     );
 }
