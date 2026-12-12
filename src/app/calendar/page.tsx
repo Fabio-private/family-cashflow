@@ -1,271 +1,230 @@
 "use client";
 
 import { useState, useEffect, useCallback, useMemo } from "react";
+import { format, startOfMonth, endOfMonth, getDaysInMonth } from "date-fns";
+import { Plus, Repeat, CalendarDays, ChevronRight } from "lucide-react";
 import { supabase } from "@/lib/supabase";
-import { Transaction } from "@/lib/types";
-import {
-    format,
-    startOfMonth,
-    endOfMonth,
-    eachDayOfInterval,
-    isSameDay,
-    addMonths,
-    subMonths,
-    isToday,
-    getDay,
-    startOfWeek,
-    endOfWeek
-} from "date-fns";
-import { it } from "date-fns/locale";
 import { useAuth } from "@/context/AuthContext";
-import {
-    ChevronLeft,
-    ChevronRight,
-    TrendingUp,
-    TrendingDown,
-    Calendar as CalendarIcon,
-    Search,
-    Filter,
-    ArrowUpRight
-} from "lucide-react";
-
+import type { Account, Category, FamilyMember, FixedItem, Transaction } from "@/lib/types";
+import { isFamilyScope, accountLabel } from "@/lib/familyScope";
+import { formatEUR, formatDayLong, parseLocalDate, monthKey } from "@/lib/format";
+import { PageHeader } from "@/components/ui/PageHeader";
+import { MonthSwitcher } from "@/components/ui/MonthSwitcher";
+import { Sheet } from "@/components/ui/Sheet";
+import { EmptyState, Skeleton } from "@/components/ui/EmptyState";
 import { AddTransactionModal } from "@/components/AddTransactionModal";
+import { MovementCard, memberName } from "@/components/member/MovementCard";
+import { RecurringEditSheet, recurringDay } from "@/components/recurring/RecurringEditSheet";
+import { MonthCalendar, type DayInfo } from "@/components/recurring/MonthCalendar";
+
+const isQuotaLike = (item: FixedItem, cats: Category[]) =>
+    item.type === "income" || !!cats.find(c => c.id === item.category_id)?.name?.toLowerCase().includes("giroconto");
+
+/** Importo mensile equivalente (le annuali pesano 1/12). */
+const monthlyAmount = (i: FixedItem) => Number(i.amount) / (i.frequency === "yearly" ? 12 : 1);
+
+/** Giorno (yyyy-MM-dd) in cui la ricorrente cade nel mese dato, o null se non cade. */
+function dueDateIn(item: FixedItem, month: Date): string | null {
+    if (item.frequency === "yearly") {
+        const anchor = item.next_generation_date ? parseLocalDate(item.next_generation_date) : null;
+        if (!anchor || isNaN(anchor.getTime()) || anchor.getMonth() !== month.getMonth()) return null;
+    }
+    const d = Math.min(recurringDay(item), getDaysInMonth(month));
+    return format(new Date(month.getFullYear(), month.getMonth(), d), "yyyy-MM-dd");
+}
 
 export default function CalendarPage() {
     const { member } = useAuth();
-    const [currentMonth, setCurrentMonth] = useState(new Date());
+    const [month, setMonth] = useState(new Date());
+    const [items, setItems] = useState<FixedItem[]>([]);
     const [transactions, setTransactions] = useState<Transaction[]>([]);
+    const [members, setMembers] = useState<FamilyMember[]>([]);
+    const [accounts, setAccounts] = useState<Account[]>([]);
+    const [categories, setCategories] = useState<Category[]>([]);
     const [isLoading, setIsLoading] = useState(true);
+    const [editing, setEditing] = useState<FixedItem | null>(null);
+    const [selectedDay, setSelectedDay] = useState<string | null>(null);
     const [isModalOpen, setIsModalOpen] = useState(false);
-    const [modalInitialRecurring, setModalInitialRecurring] = useState(false);
+
+    const familyId = member?.family_id;
 
     const fetchData = useCallback(async () => {
-        if (!member?.family_id) return;
+        if (!familyId) return;
         setIsLoading(true);
-        const start = format(startOfMonth(currentMonth), "yyyy-MM-dd");
-        const end = format(endOfMonth(currentMonth), "yyyy-MM-dd");
-
-        // Fetch with same inclusivity as Dashboard
-        let query = supabase
-            .from("transactions")
-            .select("*, categories(name), accounts(id, name, owner_id)")
-            .gte("date", start)
-            .lte("date", end)
-            .order("date", { ascending: false });
-
-        if (member.family_id) {
-            query = query.or(`family_id.eq.${member.family_id},family_id.is.null`);
-        }
-
-        const { data } = await query;
-
-        if (data) setTransactions(data as any);
+        const [fx, tx, mem, acc, cat] = await Promise.all([
+            supabase.from("fixed_items").select("*").eq("family_id", familyId).eq("active", true),
+            supabase
+                .from("transactions")
+                .select("*, categories(name), accounts(name, owner_id)")
+                .eq("family_id", familyId)
+                .gte("date", format(startOfMonth(month), "yyyy-MM-dd"))
+                .lte("date", format(endOfMonth(month), "yyyy-MM-dd"))
+                .order("date", { ascending: false }),
+            supabase.from("family_members").select("*").eq("family_id", familyId),
+            supabase.from("accounts").select("*").eq("family_id", familyId),
+            supabase.from("categories").select("*").eq("family_id", familyId),
+        ]);
+        setItems((fx.data as FixedItem[]) ?? []);
+        setTransactions((tx.data as Transaction[]) ?? []);
+        setMembers((mem.data as FamilyMember[]) ?? []);
+        setAccounts((acc.data as Account[]) ?? []);
+        setCategories((cat.data as Category[]) ?? []);
         setIsLoading(false);
-    }, [currentMonth, member?.family_id]);
+    }, [familyId, month]);
 
     useEffect(() => {
         fetchData();
+        const onChange = () => fetchData();
+        window.addEventListener("transactions-changed", onChange);
+        return () => window.removeEventListener("transactions-changed", onChange);
     }, [fetchData]);
 
-    const familyTransactions = useMemo(() => {
-        return transactions.filter(t => {
-            const isJointAccount = t.accounts && t.accounts.owner_id === null;
-            const isMealVoucher = t.accounts?.name?.toLowerCase().includes('buoni pasto');
+    const sortedItems = useMemo(
+        () => [...items].sort((a, b) => recurringDay(a) - recurringDay(b) || a.description.localeCompare(b.description)),
+        [items]
+    );
+    const fixedExpenses = useMemo(
+        () => items.filter(i => !isQuotaLike(i, categories)).reduce((a, i) => a + monthlyAmount(i), 0),
+        [items, categories]
+    );
+    const fixedQuotas = useMemo(
+        () => items.filter(i => isQuotaLike(i, categories)).reduce((a, i) => a + monthlyAmount(i), 0),
+        [items, categories]
+    );
 
-            if (t.type === 'income') {
-                return isJointAccount || isMealVoucher;
-            }
+    const familyTx = useMemo(
+        () => transactions.filter(t => monthKey(t.date) === monthKey(month) && isFamilyScope(t, members)),
+        [transactions, members, month]
+    );
 
-            // Exclude transfers from the total sum (to avoid double counting income/expense in stats)
-            if (t.categories?.name?.toLowerCase().includes('giroconto')) return false;
-
-            if (isJointAccount || isMealVoucher) return true;
-            if (t.beneficiary_id === null) return true; // Famiglia
-            if (t.beneficiary_id !== t.payer_id) return true; // Paid for someone else
-
-            return false;
-        });
-    }, [transactions]);
-
-    const days = useMemo(() => {
-        const start = startOfWeek(startOfMonth(currentMonth), { weekStartsOn: 1 });
-        const end = endOfWeek(endOfMonth(currentMonth), { weekStartsOn: 1 });
-        return eachDayOfInterval({ start, end });
-    }, [currentMonth]);
-
-    const getDailyTransactions = (day: Date) => {
-        return familyTransactions.filter(t => isSameDay(new Date(t.date), day));
-    };
-
-    const monthlyStats = useMemo(() => {
-        const income = familyTransactions.filter(t => t.type === 'income').reduce((acc, curr) => acc + Number(curr.amount), 0);
-        const expense = familyTransactions.filter(t => t.type === 'expense').reduce((acc, curr) => acc + Number(curr.amount), 0);
-        return { income, expense, balance: income - expense };
-    }, [familyTransactions]);
-
-    const peakDay = useMemo(() => {
-        const dailyExpenses = familyTransactions.filter(t => t.type === 'expense').reduce((acc: any, curr) => {
-            const date = curr.date;
-            acc[date] = (acc[date] || 0) + Number(curr.amount);
-            return acc;
-        }, {});
-
-        const sorted = Object.entries(dailyExpenses).sort((a: any, b: any) => b[1] - a[1]);
-        if (sorted.length > 0) {
-            return { date: new Date(sorted[0][0]), amount: sorted[0][1] as number };
+    const dayInfo = useMemo(() => {
+        const info: Record<string, DayInfo> = {};
+        const get = (k: string) => (info[k] ??= { expense: 0, income: 0, recurring: 0 });
+        for (const t of familyTx) {
+            const k = t.date.slice(0, 10);
+            if (t.type === "expense") get(k).expense += Number(t.amount);
+            else get(k).income += Number(t.amount);
         }
-        return null;
-    }, [familyTransactions]);
+        for (const i of items) {
+            const due = dueDateIn(i, month);
+            if (due) get(due).recurring += Number(i.amount);
+        }
+        return info;
+    }, [familyTx, items, month]);
+
+    const dayTx = useMemo(() => (selectedDay ? familyTx.filter(t => t.date.slice(0, 10) === selectedDay) : []), [familyTx, selectedDay]);
+    const dayRecurring = useMemo(() => (selectedDay ? items.filter(i => dueDateIn(i, month) === selectedDay) : []), [items, month, selectedDay]);
+
+    const accountOf = (id: string) => accounts.find(a => a.id === id);
 
     return (
-        <div className="space-y-10 animate-up">
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
-                <div>
-                    <h1 className="text-4xl font-black text-slate-900 tracking-tight">Timeline Cronologica</h1>
-                    <p className="text-slate-500 font-medium mt-1">Monitora le uscite e le entrate giorno per giorno sul calendario.</p>
-                </div>
-                <div className="flex items-center gap-4 bg-white p-2 rounded-2xl shadow-sm border border-slate-100">
-                    <button
-                        onClick={() => setCurrentMonth(subMonths(currentMonth, 1))}
-                        className="p-2 hover:bg-slate-50 rounded-xl transition-colors text-slate-400 hover:text-indigo-600"
-                    >
-                        <ChevronLeft size={20} />
+        <div className="space-y-4 md:space-y-6 animate-up">
+            <PageHeader
+                title="Ricorrenti"
+                subtitle="Spese fisse e scadenze"
+                action={
+                    <button onClick={() => setIsModalOpen(true)} className="btn-primary px-4">
+                        <Plus size={18} /> <span className="hidden sm:inline">Nuova ricorrente</span><span className="sm:hidden">Nuova</span>
                     </button>
-                    <div className="px-4 text-sm font-black text-slate-700 min-w-[150px] text-center uppercase tracking-widest">
-                        {format(currentMonth, "MMMM yyyy", { locale: it })}
-                    </div>
-                    <button
-                        onClick={() => setCurrentMonth(addMonths(currentMonth, 1))}
-                        className="p-2 hover:bg-slate-50 rounded-xl transition-colors text-slate-400 hover:text-indigo-600"
-                    >
-                        <ChevronRight size={20} />
-                    </button>
-                </div>
-            </div>
+                }
+            />
 
-            <div className="grid grid-cols-1 lg:grid-cols-4 gap-8">
-                {/* 1. Main Calendar Grid */}
-                <div className="lg:col-span-3 soft-card p-0 overflow-hidden">
-                    <div className="grid grid-cols-7 border-b border-slate-50 bg-slate-50/50">
-                        {['Lun', 'Mar', 'Mer', 'Gio', 'Ven', 'Sab', 'Dom'].map(d => (
-                            <div key={d} className="py-4 text-center text-[10px] font-black text-slate-400 uppercase tracking-widest border-r border-slate-50 last:border-r-0">
-                                {d}
-                            </div>
-                        ))}
-                    </div>
-                    <div className="grid grid-cols-7 grid-rows-5">
-                        {days.map((day, i) => {
-                            const dailyTx = getDailyTransactions(day);
-                            const income = dailyTx.filter(t => t.type === 'income').reduce((acc, curr) => acc + Number(curr.amount), 0);
-                            const expense = dailyTx.filter(t => t.type === 'expense').reduce((acc, curr) => acc + Number(curr.amount), 0);
-                            const isCurrentMonth = day.getMonth() === currentMonth.getMonth();
-
-                            return (
-                                <div
-                                    key={i}
-                                    className={`min-h-[140px] p-3 border-b border-r border-slate-50 last:border-r-0 group transition-all hover:z-10 relative
-                                        ${!isCurrentMonth ? 'bg-slate-50/30' : 'bg-white'}
-                                        ${isToday(day) ? 'ring-2 ring-indigo-600 ring-inset' : ''}
-                                    `}
-                                >
-                                    <div className="flex justify-between items-start mb-2">
-                                        <span className={`text-xs font-black ${isCurrentMonth ? (isToday(day) ? 'text-indigo-600' : 'text-slate-800') : 'text-slate-200'}`}>
-                                            {format(day, "d")}
-                                        </span>
-                                        {dailyTx.length > 0 && (
-                                            <span className="text-[10px] px-1.5 py-0.5 bg-slate-100 text-slate-400 rounded-md font-black">
-                                                {dailyTx.length} ops
-                                            </span>
-                                        )}
-                                    </div>
-                                    <div className="space-y-1 mt-auto">
-                                        {income > 0 && (
-                                            <div className="flex items-center gap-1.5 px-2 py-1 bg-emerald-50 text-emerald-600 rounded-lg text-[10px] font-black border border-emerald-100/50">
-                                                <div className="w-1 h-1 rounded-full bg-emerald-600" />
-                                                +€{income.toFixed(0)}
-                                            </div>
-                                        )}
-                                        {expense > 0 && (
-                                            <div className="flex items-center gap-1.5 px-2 py-1 bg-rose-50 text-rose-500 rounded-lg text-[10px] font-black border border-rose-100/50">
-                                                <div className="w-1 h-1 rounded-full bg-rose-500" />
-                                                -€{expense.toFixed(0)}
-                                            </div>
-                                        )}
-                                    </div>
-
-                                    {/* Hover Details Preview */}
-                                    <div className="absolute inset-0 opacity-0 group-hover:opacity-100 bg-white/95 backdrop-blur-sm p-4 flex flex-col justify-center gap-2 transition-all pointer-events-none z-20">
-                                        <p className="text-[10px] font-black text-slate-400 uppercase mb-1">{format(day, "dd MMMM", { locale: it })}</p>
-                                        <div className="flex justify-between text-xs font-black">
-                                            <span className="text-emerald-600">Entrate:</span>
-                                            <span className="text-emerald-600">€{income.toLocaleString('it-IT')}</span>
-                                        </div>
-                                        <div className="flex justify-between text-xs font-black">
-                                            <span className="text-rose-500">Uscite:</span>
-                                            <span className="text-rose-500">€{expense.toLocaleString('it-IT')}</span>
-                                        </div>
-                                    </div>
-                                </div>
-                            );
-                        })}
-                    </div>
-                </div>
-
-                {/* 2. Sidebar: Aggregates & Insights */}
-                <div className="space-y-6">
-                    <div className="soft-card">
-                        <h3 className="text-lg font-black text-slate-900 mb-6 flex items-center gap-2">
-                            <CalendarIcon size={18} className="text-indigo-600" />
-                            Riepilogo Mese
-                        </h3>
-                        <div className="space-y-6">
-                            <div className="p-4 bg-slate-50 rounded-2xl border border-slate-100">
-                                <p className="text-[10px] font-black text-slate-400 uppercase mb-1">Giornata di Picco</p>
-                                <p className="text-lg font-black text-slate-800">
-                                    {peakDay ? format(peakDay.date, "dd MMMM", { locale: it }) : "Nessuna spesa"}
-                                </p>
-                                <div className="flex items-center gap-1 mt-1 text-[10px] font-bold text-rose-500 uppercase tracking-widest">
-                                    <ArrowUpRight size={12} /> € {peakDay ? peakDay.amount.toLocaleString('it-IT') : '0'} di spesa
-                                </div>
-                            </div>
-                            <div className="p-4 bg-slate-50 rounded-2xl border border-slate-100">
-                                <p className="text-[10px] font-black text-slate-400 uppercase mb-1">Bilancio Corrente</p>
-                                <p className="text-lg font-black text-slate-800">
-                                    {monthlyStats.balance.toLocaleString('it-IT', { style: 'currency', currency: 'EUR' })}
-                                </p>
-                                <div className={`flex items-center gap-1 mt-1 text-[10px] font-bold uppercase tracking-widest ${monthlyStats.balance >= 0 ? 'text-emerald-600' : 'text-rose-500'}`}>
-                                    {monthlyStats.balance >= 0 ? <TrendingUp size={12} /> : <TrendingDown size={12} />}
-                                    {monthlyStats.balance >= 0 ? 'In attivo' : 'In passivo'}
-                                </div>
-                            </div>
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 lg:items-start">
+                {/* Ricorrenti */}
+                <section className="space-y-3">
+                    <div className="grid grid-cols-2 gap-3">
+                        <div className="soft-card">
+                            <p className="text-xs font-bold uppercase tracking-wide text-slate-500">Spese fisse / mese</p>
+                            <p className="text-xl font-extrabold text-slate-900 tabular-nums mt-1">{isLoading ? "…" : formatEUR(fixedExpenses)}</p>
+                        </div>
+                        <div className="soft-card">
+                            <p className="text-xs font-bold uppercase tracking-wide text-slate-500">Quote ed entrate fisse</p>
+                            <p className="text-xl font-extrabold text-emerald-600 tabular-nums mt-1">{isLoading ? "…" : formatEUR(fixedQuotas)}</p>
                         </div>
                     </div>
 
-                    <div className="soft-card bg-indigo-600 text-white">
-                        <TrendingUp size={24} className="mb-4 opacity-70" />
-                        <h4 className="text-xl font-black mb-2 tracking-tight line-clamp-2">Vuoi aggiungere una spesa ricorrente?</h4>
-                        <p className="text-sm font-medium opacity-80 mb-6 leading-relaxed">Configura le spese fisse per vederle automaticamente sul calendario.</p>
-                        <button
-                            onClick={() => {
-                                setModalInitialRecurring(true);
-                                setIsModalOpen(true);
-                            }}
-                            className="w-full py-4 bg-white text-indigo-600 rounded-2xl font-black text-xs uppercase tracking-widest shadow-xl shadow-black/10 active:scale-95 transition-all"
-                        >
-                            Configura ora
-                        </button>
+                    <div className="card px-4 py-2">
+                        <h2 className="section-title pt-2 pb-1">Ricorrenti attive</h2>
+                        {isLoading ? (
+                            <div className="space-y-2 py-2">
+                                <Skeleton className="h-16" /><Skeleton className="h-16" /><Skeleton className="h-16" />
+                            </div>
+                        ) : sortedItems.length === 0 ? (
+                            <EmptyState icon={Repeat} title="Nessuna ricorrente"
+                                text="Aggiungi affitto, bollette, quote mensili o abbonamenti per non dimenticarli."
+                                action={<button onClick={() => setIsModalOpen(true)} className="btn-primary"><Plus size={18} /> Nuova ricorrente</button>} />
+                        ) : (
+                            <ul className="divide-y divide-slate-100">
+                                {sortedItems.map(i => {
+                                    const acc = accountOf(i.account_id);
+                                    return (
+                                        <li key={i.id}>
+                                            <button onClick={() => setEditing(i)} className="w-full flex items-center gap-3 py-3 min-h-11 text-left rounded-xl active:bg-slate-50">
+                                                <div className="w-11 h-11 shrink-0 rounded-2xl bg-amber-50 text-amber-700 flex flex-col items-center justify-center leading-none">
+                                                    <span className="text-xs font-bold">{i.frequency === "yearly" ? "anno" : "giorno"}</span>
+                                                    <span className="text-base font-extrabold">{recurringDay(i)}</span>
+                                                </div>
+                                                <div className="min-w-0 flex-1">
+                                                    <p className="font-bold text-slate-900 truncate">{i.description}</p>
+                                                    <p className="text-[13px] text-slate-500 truncate">
+                                                        {accountLabel(acc)} · per {i.beneficiary_id ? memberName(members, i.beneficiary_id) : "la famiglia"}
+                                                        {i.frequency === "yearly" && i.next_generation_date ? ` · ${format(parseLocalDate(i.next_generation_date), "dd/MM")}` : ""}
+                                                    </p>
+                                                </div>
+                                                <span className={`font-extrabold tabular-nums shrink-0 ${i.type === "income" ? "text-emerald-600" : "text-slate-900"}`}>
+                                                    {formatEUR(Number(i.amount))}
+                                                </span>
+                                                <ChevronRight size={18} className="text-slate-300 shrink-0" />
+                                            </button>
+                                        </li>
+                                    );
+                                })}
+                            </ul>
+                        )}
                     </div>
-                </div>
+                </section>
+
+                {/* Calendario */}
+                <section className="soft-card space-y-3">
+                    <h2 className="section-title flex items-center gap-2"><CalendarDays size={16} /> Calendario</h2>
+                    <MonthSwitcher value={month} onChange={setMonth} />
+                    {isLoading ? <Skeleton className="h-72" /> : <MonthCalendar month={month} info={dayInfo} onSelect={setSelectedDay} />}
+                </section>
             </div>
+
+            <Sheet open={!!selectedDay} onClose={() => setSelectedDay(null)}
+                title={selectedDay ? formatDayLong(selectedDay) : ""}
+                subtitle={dayTx.length ? `${dayTx.length} moviment${dayTx.length === 1 ? "o" : "i"} di famiglia` : undefined}>
+                {dayRecurring.length > 0 && (
+                    <div className="mb-3 rounded-2xl bg-amber-50 p-3">
+                        <p className="text-xs font-bold uppercase tracking-wide text-amber-700 mb-1">Ricorrenti previste</p>
+                        {dayRecurring.map(i => (
+                            <div key={i.id} className="flex justify-between gap-3 text-sm font-semibold text-amber-900 py-0.5">
+                                <span className="truncate">{i.description}</span>
+                                <span className="tabular-nums shrink-0">{formatEUR(Number(i.amount))}</span>
+                            </div>
+                        ))}
+                    </div>
+                )}
+                {dayTx.length ? (
+                    <div className="divide-y divide-slate-100">
+                        {dayTx.map(t => <MovementCard key={t.id} t={t} members={members} showDate={false} />)}
+                    </div>
+                ) : (
+                    <EmptyState icon={CalendarDays} title="Nessun movimento" text="Nessuna spesa o entrata di famiglia in questo giorno." />
+                )}
+            </Sheet>
+
+            {editing && (
+                <RecurringEditSheet key={editing.id} item={editing} onClose={() => setEditing(null)}
+                    onSaved={() => { setEditing(null); fetchData(); }} />
+            )}
 
             {isModalOpen && (
                 <AddTransactionModal
+                    initialIsRecurring
                     onClose={() => setIsModalOpen(false)}
-                    initialIsRecurring={modalInitialRecurring}
-                    onSuccess={() => {
-                        fetchData();
-                        setIsModalOpen(false);
-                    }}
+                    onSuccess={() => { setIsModalOpen(false); fetchData(); }}
                 />
             )}
         </div>

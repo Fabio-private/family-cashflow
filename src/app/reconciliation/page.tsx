@@ -1,351 +1,288 @@
 "use client";
 
-import { useState, useCallback, useEffect } from "react";
+import { useState, useCallback, useEffect, useMemo } from "react";
+import { Upload, CheckCircle2, AlertTriangle, FileSpreadsheet, Plus, Landmark, Smartphone } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
 import { supabase } from "@/lib/supabase";
-import { Transaction, BankTransaction, ReconciliationResult, Account } from "@/lib/types";
+import type { Account, BankTransaction, FamilyMember, ReconciliationResult, Transaction } from "@/lib/types";
 import { parseExcelFile } from "@/lib/bankStatementParser";
 import { matchTransactions } from "@/lib/transactionMatcher";
-import { Upload, CheckCircle, AlertTriangle, FileSpreadsheet, TrendingDown, Calendar, Euro } from "lucide-react";
-import { format } from "date-fns";
-import { it } from "date-fns/locale";
-import { AddTransactionModal } from "@/components/AddTransactionModal";
+import { accountLabel } from "@/lib/familyScope";
+import { formatEUR, formatDayShort } from "@/lib/format";
+import { PageHeader } from "@/components/ui/PageHeader";
+import { EmptyState } from "@/components/ui/EmptyState";
+import { useToast } from "@/components/ui/Toast";
+import { MovementCard } from "@/components/member/MovementCard";
+
+type Tab = "matched" | "bank" | "app";
+
+const signed = (n: number) => `${n < 0 ? "−" : "+"}${formatEUR(Math.abs(n))}`;
 
 export default function ReconciliationPage() {
     const { member } = useAuth();
+    const toast = useToast();
     const [file, setFile] = useState<File | null>(null);
     const [isLoading, setIsLoading] = useState(false);
     const [error, setError] = useState<string | null>(null);
-    const [reconciliationResult, setReconciliationResult] = useState<ReconciliationResult | null>(null);
+    const [result, setResult] = useState<ReconciliationResult | null>(null);
     const [selectedAccount, setSelectedAccount] = useState<string>("");
     const [accounts, setAccounts] = useState<Account[]>([]);
-    const [filter, setFilter] = useState<'all' | 'matched' | 'unmatched'>('all');
-    const [transactionToAdd, setTransactionToAdd] = useState<BankTransaction | null>(null);
+    const [members, setMembers] = useState<FamilyMember[]>([]);
+    const [tab, setTab] = useState<Tab>("bank");
+    const [addingId, setAddingId] = useState<string | null>(null);
 
-    // Fetch accounts
-    const fetchAccounts = useCallback(async () => {
+    const fetchSetup = useCallback(async () => {
         if (!member?.family_id) return;
-        const { data } = await supabase
-            .from("accounts")
-            .select("*")
-            .eq("family_id", member.family_id)
-            .order("name");
-        if (data) {
-            setAccounts(data);
-            // Auto-select Fideuram if exists
-            const fideuram = data.find(a => a.name.toLowerCase().includes('fideuram'));
-            if (fideuram) setSelectedAccount(fideuram.id);
-        }
+        const [acc, mem] = await Promise.all([
+            supabase.from("accounts").select("*").eq("family_id", member.family_id).order("name"),
+            supabase.from("family_members").select("*").eq("family_id", member.family_id),
+        ]);
+        const list = (acc.data as Account[]) ?? [];
+        setAccounts(list);
+        setMembers((mem.data as FamilyMember[]) ?? []);
+        // Preseleziona Fideuram (conto comune) se esiste
+        const fideuram = list.find(a => a.name.toLowerCase().includes("fideuram"));
+        setSelectedAccount(prev => prev || fideuram?.id || "");
     }, [member?.family_id]);
 
     useEffect(() => {
-        fetchAccounts();
-    }, [fetchAccounts]);
+        fetchSetup();
+    }, [fetchSetup]);
+
+    const labelOf = useCallback((a: Account) => {
+        const l = accountLabel(a);
+        return accounts.filter(x => accountLabel(x) === l).length > 1 ? a.name : l;
+    }, [accounts]);
 
     const handleFileChange = (e: React.ChangeEvent<HTMLInputElement>) => {
-        const selectedFile = e.target.files?.[0];
-        if (selectedFile) {
-            setFile(selectedFile);
+        const f = e.target.files?.[0];
+        if (f) {
+            setFile(f);
             setError(null);
-            setReconciliationResult(null);
+            setResult(null);
         }
     };
 
     const handleReconcile = async () => {
         if (!file || !selectedAccount || !member?.family_id) return;
-
         setIsLoading(true);
         setError(null);
-
         try {
-            // Parse bank statement
             const bankTransactions = await parseExcelFile(file);
-
             if (bankTransactions.length === 0) {
-                throw new Error("Nessuna transazione trovata nel file. Verifica il formato.");
+                throw new Error("Nessun movimento trovato nel file. Verifica il formato.");
             }
 
-            // Fetch app transactions for selected account
+            // Confronta solo il periodo coperto dall'estratto (±3 giorni), non tutto lo storico
+            const dates = bankTransactions.map(b => b.date).sort();
+            const pad = (iso: string, days: number) => {
+                const [y, m, d] = iso.split("-").map(Number);
+                const dt = new Date(y, m - 1, d + days);
+                return `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, "0")}-${String(dt.getDate()).padStart(2, "0")}`;
+            };
+
             const { data: appTxs, error: fetchError } = await supabase
                 .from("transactions")
-                .select("id, created_at, amount, description, type, date, category_id, payer_id, beneficiary_id, account_id, family_id")
+                .select("*, categories(name), accounts(name, owner_id)")
                 .eq("family_id", member.family_id)
                 .eq("account_id", selectedAccount)
+                .gte("date", pad(dates[0], -3))
+                .lte("date", pad(dates[dates.length - 1], 3))
                 .order("date", { ascending: false });
-
             if (fetchError) throw fetchError;
 
-            // Perform matching
-            const result = matchTransactions(bankTransactions, appTxs || [], {
+            const res = matchTransactions(bankTransactions, (appTxs as Transaction[]) || [], {
                 dateTolerance: 2,
                 amountTolerance: 0.01,
-                useFuzzyMatching: false
+                useFuzzyMatching: false,
             });
-
-            setReconciliationResult(result);
-        } catch (err: any) {
-            setError(err.message || "Errore durante la riconciliazione");
+            setResult(res);
+            setTab(res.unmatchedBank.length > 0 ? "bank" : res.unmatchedApp.length > 0 ? "app" : "matched");
+        } catch (err) {
+            const msg = err instanceof Error ? err.message : "Errore durante il confronto";
+            setError(msg);
+            toast(msg, "error");
         } finally {
             setIsLoading(false);
         }
     };
 
-    const handleAddTransaction = (bankTx: BankTransaction) => {
-        setTransactionToAdd(bankTx);
-    };
-
-    const getFilteredMatches = () => {
-        if (!reconciliationResult) return [];
-
-        if (filter === 'matched') {
-            return reconciliationResult.matched;
-        } else if (filter === 'unmatched') {
-            return reconciliationResult.unmatchedBank.map(bankTx => ({
-                bankTransaction: bankTx,
-                appTransaction: undefined,
-                matchScore: 0,
-                status: 'unmatched_bank' as const,
-                issues: undefined
-            }));
-        } else {
-            // All
-            const all = [...reconciliationResult.matched];
-            reconciliationResult.unmatchedBank.forEach(bankTx => {
-                all.push({
-                    bankTransaction: bankTx,
-                    appTransaction: undefined,
-                    matchScore: 0,
-                    status: 'unmatched_bank' as const,
-                    issues: undefined
-                });
-            });
-            return all;
+    /** Crea in app un movimento presente solo in banca. */
+    const addFromBank = async (b: BankTransaction) => {
+        if (!member?.family_id || !result) return;
+        const acc = accounts.find(a => a.id === selectedAccount);
+        setAddingId(b.id);
+        const { data, error: insErr } = await supabase
+            .from("transactions")
+            .insert({
+                amount: Math.abs(b.amount),
+                description: b.description || "Movimento bancario",
+                type: b.amount < 0 ? "expense" : "income",
+                date: b.date,
+                account_id: selectedAccount,
+                payer_id: acc?.owner_id ?? member.id,
+                beneficiary_id: null,
+                category_id: null,
+                family_id: member.family_id,
+            })
+            .select("*, categories(name), accounts(name, owner_id)")
+            .single();
+        setAddingId(null);
+        if (insErr || !data) {
+            toast("Errore: " + (insErr?.message ?? "inserimento non riuscito"), "error");
+            return;
         }
+        setResult(prev => prev && {
+            ...prev,
+            matched: [...prev.matched, { bankTransaction: b, appTransaction: data as Transaction, matchScore: 100, status: "matched" }],
+            unmatchedBank: prev.unmatchedBank.filter(x => x.id !== b.id),
+            summary: { ...prev.summary, matched: prev.summary.matched + 1, unmatchedBank: prev.summary.unmatchedBank - 1 },
+        });
+        window.dispatchEvent(new Event("transactions-changed"));
+        toast("Movimento aggiunto (senza categoria: completalo da Movimenti)");
     };
+
+    const counts = useMemo(() => ({
+        matched: result?.matched.length ?? 0,
+        bank: result?.unmatchedBank.length ?? 0,
+        app: result?.unmatchedApp.length ?? 0,
+    }), [result]);
+
+    const TABS: { id: Tab; label: string; tone: string }[] = [
+        { id: "matched", label: "Abbinati", tone: "bg-emerald-600 border-emerald-600" },
+        { id: "bank", label: "Solo in banca", tone: "bg-amber-500 border-amber-500" },
+        { id: "app", label: "Solo in app", tone: "bg-orange-600 border-orange-600" },
+    ];
 
     return (
-        <div className="space-y-8 animate-up">
-            <div>
-                <h1 className="text-4xl font-black text-slate-900 tracking-tight">Riconciliazione Estratto Conto</h1>
-                <p className="text-slate-500 font-medium mt-1">Confronta l'estratto conto bancario con le transazioni registrate.</p>
-            </div>
+        <div className="space-y-4 md:space-y-6 animate-up">
+            <PageHeader title="Riconciliazione" subtitle="Confronta l'estratto conto con i movimenti registrati" />
 
-            {/* Upload Section */}
-            <div className="soft-card p-8">
-                <div className="flex flex-col md:flex-row gap-6">
-                    <div className="flex-1">
-                        <label className="block text-sm font-black text-slate-700 mb-3 uppercase tracking-widest">
-                            Seleziona Conto
-                        </label>
-                        <select
-                            value={selectedAccount}
-                            onChange={(e) => setSelectedAccount(e.target.value)}
-                            className="w-full bg-slate-50 border-2 border-slate-100 rounded-xl p-4 text-slate-800 font-bold focus:border-indigo-200 focus:ring-4 focus:ring-indigo-50 outline-none"
-                        >
-                            <option value="">Scegli un conto...</option>
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-[minmax(0,380px)_1fr] lg:items-start">
+                {/* Impostazioni */}
+                <section className="soft-card space-y-4">
+                    <div>
+                        <p className="field-label">Conto</p>
+                        <div className="flex gap-2 overflow-x-auto no-scrollbar -mx-1 px-1 pb-1 lg:flex-wrap">
                             {accounts.map(a => (
-                                <option key={a.id} value={a.id}>{a.name}</option>
+                                <button key={a.id} onClick={() => { setSelectedAccount(a.id); setResult(null); }}
+                                    className={`chip ${selectedAccount === a.id ? "chip-active" : ""}`}>
+                                    {labelOf(a)}
+                                </button>
                             ))}
-                        </select>
+                        </div>
                     </div>
 
-                    <div className="flex-1">
-                        <label className="block text-sm font-black text-slate-700 mb-3 uppercase tracking-widest">
-                            Carica Estratto Conto (Excel)
+                    <div>
+                        <p className="field-label">Estratto conto (Excel o CSV)</p>
+                        <input type="file" accept=".xlsx,.xls,.csv" onChange={handleFileChange} className="sr-only" id="file-upload" />
+                        <label htmlFor="file-upload"
+                            className="flex flex-col items-center justify-center gap-2 min-h-32 w-full rounded-2xl border-2 border-dashed border-indigo-200 bg-indigo-50/60 p-5 text-center cursor-pointer active:bg-indigo-100 hover:bg-indigo-50">
+                            {file ? <FileSpreadsheet size={28} className="text-indigo-600" /> : <Upload size={28} className="text-indigo-600" />}
+                            <span className="text-[15px] font-bold text-indigo-700 break-all">{file ? file.name : "Tocca per scegliere il file"}</span>
+                            <span className="text-xs text-indigo-500">{file ? "Tocca per cambiarlo" : "Export movimenti dalla banca (.xlsx, .xls, .csv)"}</span>
                         </label>
-                        <div className="relative">
-                            <input
-                                type="file"
-                                accept=".xlsx,.xls"
-                                onChange={handleFileChange}
-                                className="hidden"
-                                id="file-upload"
-                            />
-                            <label
-                                htmlFor="file-upload"
-                                className="flex items-center justify-center gap-3 w-full bg-indigo-50 border-2 border-indigo-100 border-dashed rounded-xl p-6 cursor-pointer hover:bg-indigo-100 transition-all"
-                            >
-                                <Upload size={24} className="text-indigo-600" />
-                                <span className="text-sm font-black text-indigo-700">
-                                    {file ? file.name : "Clicca per caricare"}
-                                </span>
-                            </label>
-                        </div>
                     </div>
-                </div>
 
-                {error && (
-                    <div className="mt-4 p-4 bg-rose-50 border border-rose-200 rounded-xl">
-                        <p className="text-sm font-bold text-rose-700">{error}</p>
-                    </div>
-                )}
+                    {error && <p className="rounded-2xl bg-rose-50 border border-rose-200 p-3 text-sm font-semibold text-rose-700">{error}</p>}
 
-                <button
-                    onClick={handleReconcile}
-                    disabled={!file || !selectedAccount || isLoading}
-                    className="mt-6 w-full py-4 bg-indigo-600 text-white rounded-xl font-black text-sm uppercase tracking-widest hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed transition-all shadow-xl shadow-indigo-100"
-                >
-                    {isLoading ? "Elaborazione..." : "Avvia Riconciliazione"}
-                </button>
-            </div>
+                    <button onClick={handleReconcile} disabled={!file || !selectedAccount || isLoading} className="btn-primary w-full">
+                        {isLoading ? "Elaborazione…" : "Confronta"}
+                    </button>
+                </section>
 
-            {/* Results Section */}
-            {reconciliationResult && (
-                <>
-                    {/* Summary */}
-                    <div className="grid grid-cols-1 md:grid-cols-4 gap-4">
-                        <div className="soft-card p-6 bg-emerald-50 border-emerald-100">
-                            <div className="flex items-center gap-3 mb-2">
-                                <CheckCircle className="text-emerald-600" size={24} />
-                                <span className="text-xs font-black text-emerald-600 uppercase tracking-widest">Matchate</span>
-                            </div>
-                            <p className="text-3xl font-black text-emerald-700">{reconciliationResult.summary.matched}</p>
+                {/* Risultati */}
+                <section className="space-y-3 min-w-0">
+                    {!result ? (
+                        <div className="soft-card">
+                            <EmptyState icon={Landmark} title="Nessun confronto"
+                                text="Scegli il conto, carica l'estratto conto e tocca «Confronta»." />
                         </div>
-
-                        <div className="soft-card p-6 bg-amber-50 border-amber-100">
-                            <div className="flex items-center gap-3 mb-2">
-                                <AlertTriangle className="text-amber-600" size={24} />
-                                <span className="text-xs font-black text-amber-600 uppercase tracking-widest">In banca, non in app</span>
+                    ) : (
+                        <>
+                            <div className="grid grid-cols-3 gap-2">
+                                {TABS.map(t => (
+                                    <button key={t.id} onClick={() => setTab(t.id)}
+                                        className={`min-h-16 rounded-2xl border px-2 py-2 text-center transition active:scale-[0.98]
+                                            ${tab === t.id ? `${t.tone} text-white` : "bg-white border-slate-200 text-slate-700"}`}>
+                                        <span className="block text-xl font-extrabold tabular-nums">{counts[t.id]}</span>
+                                        <span className="block text-xs font-bold leading-tight">{t.label}</span>
+                                    </button>
+                                ))}
                             </div>
-                            <p className="text-3xl font-black text-amber-700">{reconciliationResult.summary.unmatchedBank}</p>
-                        </div>
-
-                        <div className="soft-card p-6 bg-orange-50 border-orange-100">
-                            <div className="flex items-center gap-3 mb-2">
-                                <FileSpreadsheet className="text-orange-600" size={24} />
-                                <span className="text-xs font-black text-orange-600 uppercase tracking-widest">In app, non in banca</span>
-                            </div>
-                            <p className="text-3xl font-black text-orange-700">{reconciliationResult.summary.unmatchedApp}</p>
-                        </div>
-
-                        <div className="soft-card p-6 bg-indigo-50 border-indigo-100">
-                            <div className="flex items-center gap-3 mb-2">
-                                <Euro className="text-indigo-600" size={24} />
-                                <span className="text-xs font-black text-indigo-600 uppercase tracking-widest">Differenza</span>
-                            </div>
-                            <p className="text-3xl font-black text-indigo-700">
-                                €{Math.abs(reconciliationResult.summary.balanceDifference).toFixed(2)}
+                            <p className="text-xs text-slate-500 px-1">
+                                Differenza tra i totali: {formatEUR(Math.abs(result.summary.balanceDifference))}
                             </p>
-                        </div>
-                    </div>
 
-                    {/* Filters */}
-                    <div className="flex gap-3">
-                        <button
-                            onClick={() => setFilter('all')}
-                            className={`px-6 py-3 rounded-xl font-black text-sm uppercase tracking-widest transition-all ${filter === 'all' ? 'bg-indigo-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                                }`}
-                        >
-                            Tutte
-                        </button>
-                        <button
-                            onClick={() => setFilter('matched')}
-                            className={`px-6 py-3 rounded-xl font-black text-sm uppercase tracking-widest transition-all ${filter === 'matched' ? 'bg-emerald-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                                }`}
-                        >
-                            Matchate
-                        </button>
-                        <button
-                            onClick={() => setFilter('unmatched')}
-                            className={`px-6 py-3 rounded-xl font-black text-sm uppercase tracking-widest transition-all ${filter === 'unmatched' ? 'bg-amber-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
-                                }`}
-                        >
-                            Da verificare
-                        </button>
-                    </div>
+                            <div className="card px-4 py-1">
+                                {tab === "matched" && (
+                                    counts.matched === 0 ? <EmptyState icon={CheckCircle2} title="Nessun abbinamento" /> : (
+                                        <ul className="divide-y divide-slate-100">
+                                            {result.matched.map(m => (
+                                                <li key={m.bankTransaction.id} className="py-3">
+                                                    <BankRow b={m.bankTransaction} />
+                                                    {m.appTransaction && (
+                                                        <div className="mt-2 flex items-start gap-2 rounded-xl bg-emerald-50 px-3 py-2">
+                                                            <Smartphone size={16} className="text-emerald-600 mt-0.5 shrink-0" />
+                                                            <div className="min-w-0 flex-1 text-sm">
+                                                                <p className="font-semibold text-emerald-900 truncate">{m.appTransaction.description || "—"}</p>
+                                                                <p className="text-xs text-emerald-700">
+                                                                    {formatDayShort(m.appTransaction.date)} · {formatEUR(Number(m.appTransaction.amount))}
+                                                                </p>
+                                                            </div>
+                                                        </div>
+                                                    )}
+                                                    {m.issues && m.issues.length > 0 && (
+                                                        <p className="mt-1.5 flex items-center gap-1.5 text-xs font-semibold text-amber-700">
+                                                            <AlertTriangle size={14} /> {m.issues.join(" · ")}
+                                                        </p>
+                                                    )}
+                                                </li>
+                                            ))}
+                                        </ul>
+                                    )
+                                )}
 
-                    {/* Transactions List */}
-                    <div className="soft-card p-0 overflow-hidden">
-                        <div className="overflow-x-auto">
-                            <table className="w-full">
-                                <thead>
-                                    <tr className="bg-slate-50/50 text-[10px] font-black text-slate-400 uppercase tracking-[0.2em]">
-                                        <th className="px-6 py-4 text-left">Stato</th>
-                                        <th className="px-6 py-4 text-left">Data Banca</th>
-                                        <th className="px-6 py-4 text-left">Importo Banca</th>
-                                        <th className="px-6 py-4 text-left">Data App</th>
-                                        <th className="px-6 py-4 text-left">Importo App</th>
-                                        <th className="px-6 py-4 text-left">Note</th>
-                                        <th className="px-6 py-4"></th>
-                                    </tr>
-                                </thead>
-                                <tbody className="divide-y divide-slate-50">
-                                    {getFilteredMatches().map((match, idx) => (
-                                        <tr key={idx} className="hover:bg-slate-50/50 transition-colors">
-                                            <td className="px-6 py-4">
-                                                {match.status === 'matched' ? (
-                                                    <span className="flex items-center gap-2 bg-emerald-50 text-emerald-700 text-[10px] font-black px-3 py-1.5 rounded-lg uppercase w-fit">
-                                                        <CheckCircle size={14} /> Match
-                                                    </span>
-                                                ) : (
-                                                    <span className="flex items-center gap-2 bg-amber-50 text-amber-700 text-[10px] font-black px-3 py-1.5 rounded-lg uppercase w-fit">
-                                                        <AlertTriangle size={14} /> Manca
-                                                    </span>
-                                                )}
-                                            </td>
-                                            <td className="px-6 py-4 text-sm font-bold text-slate-700">
-                                                {format(new Date(match.bankTransaction.date), "dd MMM yyyy", { locale: it })}
-                                            </td>
-                                            <td className="px-6 py-4 text-sm font-black text-slate-900">
-                                                {match.bankTransaction.amount.toLocaleString('it-IT', { style: 'currency', currency: 'EUR' })}
-                                            </td>
-                                            <td className="px-6 py-4 text-sm font-bold text-slate-700">
-                                                {match.appTransaction ? format(new Date(match.appTransaction.date), "dd MMM yyyy", { locale: it }) : '-'}
-                                            </td>
-                                            <td className="px-6 py-4 text-sm font-black text-slate-900">
-                                                {match.appTransaction ? match.appTransaction.amount.toLocaleString('it-IT', { style: 'currency', currency: 'EUR' }) : '-'}
-                                            </td>
-                                            <td className="px-6 py-4">
-                                                {match.issues && match.issues.length > 0 ? (
-                                                    <div className="text-[10px] font-bold text-amber-600">
-                                                        {match.issues.join(', ')}
-                                                    </div>
-                                                ) : (
-                                                    <span className="text-[10px] font-bold text-slate-400">-</span>
-                                                )}
-                                            </td>
-                                            <td className="px-6 py-4">
-                                                {match.status === 'unmatched_bank' && (
-                                                    <button
-                                                        onClick={() => handleAddTransaction(match.bankTransaction)}
-                                                        className="px-4 py-2 bg-indigo-600 text-white rounded-lg text-[10px] font-black uppercase tracking-widest hover:bg-indigo-700 transition-all"
-                                                    >
-                                                        Aggiungi
+                                {tab === "bank" && (
+                                    counts.bank === 0 ? <EmptyState icon={CheckCircle2} title="Tutto registrato" text="Ogni movimento della banca è presente in app." /> : (
+                                        <ul className="divide-y divide-slate-100">
+                                            {result.unmatchedBank.map(b => (
+                                                <li key={b.id} className="py-3 flex items-center gap-3">
+                                                    <div className="min-w-0 flex-1"><BankRow b={b} /></div>
+                                                    <button onClick={() => addFromBank(b)} disabled={addingId !== null}
+                                                        className="btn-primary min-h-11 px-3 text-sm shrink-0">
+                                                        <Plus size={16} /> {addingId === b.id ? "…" : "Aggiungi"}
                                                     </button>
-                                                )}
-                                            </td>
-                                        </tr>
-                                    ))}
-                                </tbody>
-                            </table>
-                        </div>
-                    </div>
-                </>
-            )}
+                                                </li>
+                                            ))}
+                                        </ul>
+                                    )
+                                )}
 
-            {/* Add Transaction Modal */}
-            {transactionToAdd && (
-                <AddTransactionModal
-                    onClose={() => setTransactionToAdd(null)}
-                    onSuccess={() => {
-                        setTransactionToAdd(null);
-                        handleReconcile(); // Re-run reconciliation
-                    }}
-                    transactionToEdit={{
-                        id: '',
-                        created_at: '',
-                        amount: Math.abs(transactionToAdd.amount),
-                        description: transactionToAdd.description || '',
-                        type: transactionToAdd.amount < 0 ? 'expense' : 'income',
-                        category_id: '',
-                        payer_id: '',
-                        beneficiary_id: null,
-                        account_id: selectedAccount,
-                        family_id: member?.family_id || '',
-                        date: transactionToAdd.date
-                    } as any}
-                />
-            )}
+                                {tab === "app" && (
+                                    counts.app === 0 ? <EmptyState icon={CheckCircle2} title="Nessuna differenza" text="Tutti i movimenti in app sono anche in banca." /> : (
+                                        <div className="divide-y divide-slate-100">
+                                            {result.unmatchedApp.map(t => <MovementCard key={t.id} t={t} members={members} />)}
+                                        </div>
+                                    )
+                                )}
+                            </div>
+                        </>
+                    )}
+                </section>
+            </div>
+        </div>
+    );
+}
+
+function BankRow({ b }: { b: BankTransaction }) {
+    return (
+        <div className="flex items-start gap-3">
+            <div className="min-w-0 flex-1">
+                <p className="font-bold text-slate-900 text-sm leading-snug line-clamp-2">{b.description}</p>
+                <p className="text-xs text-slate-500 mt-0.5 flex items-center gap-1"><Landmark size={12} /> {formatDayShort(b.date)}</p>
+            </div>
+            <span className={`font-extrabold tabular-nums shrink-0 ${b.amount < 0 ? "text-slate-900" : "text-emerald-600"}`}>{signed(b.amount)}</span>
         </div>
     );
 }

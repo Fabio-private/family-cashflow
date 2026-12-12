@@ -1,6 +1,5 @@
 "use client";
 
-import { useMemo } from "react";
 import {
     AreaChart,
     Area,
@@ -11,8 +10,14 @@ import {
     ResponsiveContainer,
 } from 'recharts';
 
+interface ChartPoint {
+    name: string;
+    income: number;
+    expense: number;
+}
+
 interface DashboardChartProps {
-    data?: any[];
+    data?: ChartPoint[];
 }
 
 const defaultData = [
@@ -27,7 +32,7 @@ const defaultData = [
 
 export default function DashboardChart({ data = defaultData }: DashboardChartProps) {
     return (
-        <div className="h-[300px] w-full">
+        <div className="h-[240px] md:h-[300px] w-full">
             <ResponsiveContainer width="100%" height="100%">
                 <AreaChart data={data} margin={{ top: 10, right: 10, left: -20, bottom: 0 }}>
                     <defs>

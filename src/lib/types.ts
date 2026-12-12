@@ -77,7 +77,7 @@ export interface BankTransaction {
     description: string;
     amount: number;
     balance?: number;
-    raw: any; // original data from CSV
+    raw: unknown; // original data from CSV
 }
 
 export type ReconciliationStatus = 'matched' | 'unmatched_bank' | 'unmatched_app' | 'discrepancy';

@@ -1,61 +1,72 @@
 "use client";
 
-import { useState, useEffect } from "react";
 import Link from "next/link";
 import { usePathname } from "next/navigation";
-import { supabase } from "@/lib/supabase";
-import {
-    LayoutDashboard,
-    Wallet,
-    PieChart,
-    Calendar,
-    Share2,
-    Settings,
-    UserCircle
-} from "lucide-react";
+import { Home, ListOrdered, PieChart, Plus, Menu, type LucideIcon } from "lucide-react";
 
-const menuItems = [
-    { icon: LayoutDashboard, href: "/", label: "Home" },
-    { icon: Wallet, href: "/transactions", label: "Conti" },
-    { icon: PieChart, href: "/analytics", label: "Analisi" },
-    { icon: Share2, href: "/share", label: "Hub" },
+export const OPEN_ADD_TRANSACTION_EVENT = "open-add-transaction";
+
+export function openAddTransaction() {
+    window.dispatchEvent(new CustomEvent(OPEN_ADD_TRANSACTION_EVENT));
+}
+
+type NavItem = { icon: LucideIcon; href: string; label: string; match: (p: string) => boolean };
+
+const startsWith = (p: string, base: string) => p === base || p.startsWith(base + "/");
+
+/** Route raggiungibili dalla pagina "Altro" (Famiglia & impostazioni). */
+const MORE_ROUTES = ["/share", "/calendar", "/reconciliation", "/import"];
+
+const LEFT: NavItem[] = [
+    { icon: Home, href: "/", label: "Home", match: p => p === "/" },
+    { icon: ListOrdered, href: "/transactions", label: "Movimenti", match: p => startsWith(p, "/transactions") },
+];
+const RIGHT: NavItem[] = [
+    { icon: PieChart, href: "/analytics", label: "Analisi", match: p => startsWith(p, "/analytics") },
+    { icon: Menu, href: "/share", label: "Altro", match: p => MORE_ROUTES.some(r => startsWith(p, r)) },
 ];
 
-import { useAuth } from "@/context/AuthContext";
+function NavLink({ item, pathname }: { item: NavItem; pathname: string }) {
+    const Icon = item.icon;
+    const active = item.match(pathname);
+    return (
+        <Link
+            href={item.href}
+            aria-current={active ? "page" : undefined}
+            className={`flex flex-col items-center justify-center gap-0.5 min-h-11 h-16 rounded-2xl transition-colors active:bg-slate-100 ${active ? "text-indigo-600" : "text-slate-500"}`}
+        >
+            <span className={`flex items-center justify-center w-12 h-8 rounded-full transition-colors ${active ? "bg-indigo-50" : ""}`}>
+                <Icon size={22} strokeWidth={active ? 2.5 : 2} />
+            </span>
+            <span className={`text-xs leading-none ${active ? "font-bold" : "font-semibold"}`}>{item.label}</span>
+        </Link>
+    );
+}
 
 export function BottomNav() {
-    const pathname = usePathname();
-    const { member } = useAuth();
+    const pathname = usePathname() || "/";
 
     return (
-        <nav className="fixed bottom-0 left-0 right-0 bg-white/80 backdrop-blur-xl border-t border-slate-100 px-6 py-3 flex items-center justify-between z-50 md:hidden">
-            {menuItems.map((item) => {
-                const Icon = item.icon;
-                const isActive = pathname === item.href;
-                return (
-                    <Link
-                        key={item.href}
-                        href={item.href}
-                        className={`flex flex-col items-center gap-1 transition-all ${isActive ? 'text-indigo-600' : 'text-slate-400'}`}
-                    >
-                        <div className={`p-2 rounded-xl transition-all ${isActive ? 'bg-indigo-50 shadow-sm' : ''}`}>
-                            <Icon size={20} strokeWidth={isActive ? 2.5 : 2} />
-                        </div>
-                        <span className="text-[10px] font-black uppercase tracking-tighter">{item.label}</span>
-                    </Link>
-                );
-            })}
+        <nav
+            aria-label="Navigazione principale"
+            className="md:hidden fixed inset-x-0 bottom-0 z-50 bg-white/95 backdrop-blur-xl border-t border-slate-200/70 shadow-[0_-4px_20px_rgba(15,23,42,0.05)] pb-safe"
+        >
+            <div className="grid grid-cols-5 items-center h-16 px-1 max-w-lg mx-auto">
+                {LEFT.map(item => <NavLink key={item.href} item={item} pathname={pathname} />)}
 
-            <Link href="/share" className="flex flex-col items-center gap-1">
-                <div className="w-9 h-9 rounded-xl overflow-hidden border-2 border-white shadow-sm ring-1 ring-slate-100">
-                    <img
-                        src={`https://ui-avatars.com/api/?name=${encodeURIComponent(member?.name || 'User')}&background=6366f1&color=fff&bold=true`}
-                        className="w-full h-full object-cover"
-                        alt="Profile"
-                    />
+                <div className="flex justify-center">
+                    <button
+                        type="button"
+                        onClick={openAddTransaction}
+                        aria-label="Aggiungi operazione"
+                        className="-mt-7 w-[60px] h-[60px] rounded-full bg-indigo-600 text-white flex items-center justify-center shadow-lg shadow-indigo-600/30 ring-[5px] ring-[#f1f5f9] active:scale-95 active:bg-indigo-700 transition"
+                    >
+                        <Plus size={30} strokeWidth={2.75} />
+                    </button>
                 </div>
-                <span className="text-[10px] font-black uppercase tracking-tighter text-slate-400">Io</span>
-            </Link>
+
+                {RIGHT.map(item => <NavLink key={item.href} item={item} pathname={pathname} />)}
+            </div>
         </nav>
     );
 }

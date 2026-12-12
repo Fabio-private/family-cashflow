@@ -1,294 +1,211 @@
 "use client";
 
 import { use, useState, useEffect, useCallback, useMemo } from "react";
+import Link from "next/link";
+import { format, startOfMonth, endOfMonth } from "date-fns";
+import { ArrowLeft, Inbox, UserX } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
 import { supabase } from "@/lib/supabase";
-import { Transaction, MonthlySummary } from "@/lib/types";
-import { format, startOfWeek, endOfWeek, eachDayOfInterval, isSameDay } from "date-fns";
-import { it } from "date-fns/locale";
-import Link from "next/link";
-import dynamic from "next/dynamic";
-import {
-    TrendingUp,
-    TrendingDown,
-    Wallet,
-    ArrowLeft,
-    Calendar,
-    Activity,
-    UserCircle,
-    Download,
-    Share2,
-    CheckCircle2
-} from "lucide-react";
+import type { FamilyMember, Transaction } from "@/lib/types";
+import { classify, isFamilyScope, isSettlement, isSharedAccount, accountLabel, parentsOf } from "@/lib/familyScope";
+import { formatEUR, formatEURCompact, monthKey } from "@/lib/format";
+import { MonthSwitcher } from "@/components/ui/MonthSwitcher";
+import { EmptyState, Skeleton } from "@/components/ui/EmptyState";
+import { BarList, type BarItem } from "@/components/analytics/BarList";
+import { MovementCard } from "@/components/member/MovementCard";
 
-const DashboardChart = dynamic(() => import("@/components/DashboardChart"), { ssr: false });
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const sum = (txs: Transaction[]) => txs.reduce((a, t) => a + Number(t.amount), 0);
+
+function groupBy(txs: Transaction[], keyOf: (t: Transaction) => string): BarItem[] {
+    const map = new Map<string, number>();
+    for (const t of txs) map.set(keyOf(t), (map.get(keyOf(t)) ?? 0) + Number(t.amount));
+    return [...map.entries()].map(([k, v]) => ({ key: k, label: k, value: v })).sort((a, b) => b.value - a.value);
+}
 
 export default function MemberPage({ params }: { params: Promise<{ id: string }> }) {
     const { member: currentMember } = useAuth();
     const { id: idParam } = use(params);
-    const initialName = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(idParam)
-        ? "Membro"
-        : idParam.charAt(0).toUpperCase() + idParam.slice(1);
-
+    const [month, setMonth] = useState(new Date());
+    const [members, setMembers] = useState<FamilyMember[]>([]);
     const [transactions, setTransactions] = useState<Transaction[]>([]);
-    const [summary, setSummary] = useState<MonthlySummary[]>([]);
-    const [memberName, setMemberName] = useState(initialName);
-    const [isLoading, setIsLoading] = useState(true);
+    // Chiave dell'ultimo caricamento completato: lo skeleton appare solo cambiando mese
+    const [loadedKey, setLoadedKey] = useState<string | null>(null);
 
-    const fetchData = useCallback(async () => {
-        setIsLoading(true);
-        if (!currentMember?.family_id) return;
+    const familyId = currentMember?.family_id;
 
-        const currentMonth = format(new Date(), "yyyy-MM");
-
-        // 1. Resolve member from ID or Name
-        const isUuid = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(idParam);
-        let query = supabase.from("family_members").select("id, name");
-
-        if (isUuid) {
-            query = query.eq("id", idParam);
-        } else {
-            // Capitalize for legacy name-based URLs
-            const capitalizedName = idParam.charAt(0).toUpperCase() + idParam.slice(1);
-            query = query.eq("name", capitalizedName);
-        }
-
-        const { data: memberObj } = await query.eq("family_id", currentMember.family_id).single();
-
-        if (memberObj) {
-            setMemberName(memberObj.name);
-            const memberId = memberObj.id;
-
-            // 2. Fetch transactions where member is payer OR beneficiary
-            const { data: txData } = await supabase
+    const fetchData = useCallback(() => {
+        if (!familyId) return;
+        const fid = familyId;
+        return Promise.all([
+            supabase.from("family_members").select("*").eq("family_id", fid),
+            supabase
                 .from("transactions")
-                .select("*, categories(name), payer:family_members!payer_id(name, id), beneficiary:family_members!beneficiary_id(name, id), accounts(name)")
-                .or(`payer_id.eq.${memberId},beneficiary_id.eq.${memberId}`)
-                .order("date", { ascending: false });
+                .select("*, categories(name), accounts(name, owner_id)")
+                .eq("family_id", fid)
+                .gte("date", format(startOfMonth(month), "yyyy-MM-dd"))
+                .lte("date", format(endOfMonth(month), "yyyy-MM-dd"))
+                .order("date", { ascending: false }),
+        ]).then(([mem, tx]) => {
+            setMembers((mem.data as FamilyMember[]) ?? []);
+            setTransactions((tx.data as Transaction[]) ?? []);
+            setLoadedKey(`${familyId}|${monthKey(month)}`);
+        });
+    }, [familyId, month]);
 
-            // 3. Fetch summary for basic stats
-            const { data: sumData } = await supabase
-                .from("monthly_summary")
-                .select("*")
-                .eq("month", currentMonth)
-                .eq("member_name", memberObj.name);
-
-            if (txData) setTransactions(txData as any);
-            if (sumData) setSummary(sumData as any);
-        }
-
-        setIsLoading(false);
-    }, [idParam, currentMember?.family_id]);
+    const isLoading = loadedKey !== `${familyId}|${monthKey(month)}`;
 
     useEffect(() => {
         fetchData();
+        const onChange = () => fetchData();
+        window.addEventListener("transactions-changed", onChange);
+        return () => window.removeEventListener("transactions-changed", onChange);
     }, [fetchData]);
 
-    const stats = useMemo(() => {
-        const incomeTxs = transactions.filter(t =>
-            t.type === 'income' &&
-            !t.categories?.name?.toLowerCase().includes('giroconto') &&
-            !t.accounts?.name?.toLowerCase().includes('buoni pasto')
+    // Supporta sia /member/<uuid> sia i vecchi URL per nome (/member/fabio)
+    const person = useMemo(() => {
+        const key = decodeURIComponent(idParam);
+        return UUID_RE.test(key)
+            ? members.find(m => m.id === key)
+            : members.find(m => m.name.toLowerCase() === key.toLowerCase());
+    }, [members, idParam]);
+
+    const isAdult = person?.role === "parent";
+    const other = useMemo(
+        () => (person && isAdult ? parentsOf(members).find(p => p.id !== person.id) : undefined),
+        [members, person, isAdult]
+    );
+
+    // Movimenti di famiglia che coinvolgono la persona (mai le spese personali)
+    const involved = useMemo(() => {
+        if (!person) return [];
+        return transactions.filter(t =>
+            (t.payer_id === person.id || t.beneficiary_id === person.id) &&
+            isFamilyScope(t, members) && classify(t, members) !== "personal"
         );
-        const expenseTxs = transactions.filter(t => t.type === 'expense');
+    }, [transactions, members, person]);
 
-        const income = incomeTxs.reduce((acc, curr) => acc + Number(curr.amount), 0);
-        const expense = expenseTxs.reduce((acc, curr) => acc + Number(curr.amount), 0);
+    const adult = useMemo(() => {
+        if (!person || !isAdult) return null;
+        const paid = involved.filter(t => t.payer_id === person.id && t.type === "expense");
+        const kidsOrFamily = paid.filter(t => ["family", "kids"].includes(classify(t, members)));
+        const cross = involved.filter(t => t.type === "expense" && classify(t, members) === "cross" && !isSettlement(t));
+        const settlements = involved.filter(t => t.type === "expense" && isSettlement(t));
+        return {
+            quotas: sum(involved.filter(t => t.payer_id === person.id && classify(t, members) === "transfer")),
+            fromPersonal: sum(kidsOrFamily.filter(t => !isSharedAccount(t.accounts))),
+            fromShared: sum(kidsOrFamily.filter(t => isSharedAccount(t.accounts))),
+            forOther: sum(cross.filter(t => t.payer_id === person.id && t.beneficiary_id === other?.id)),
+            fromOther: sum(cross.filter(t => t.beneficiary_id === person.id && t.payer_id === other?.id)),
+            settlementsPaid: sum(settlements.filter(t => t.payer_id === person.id)),
+            settlementsReceived: sum(settlements.filter(t => t.payer_id !== person.id)),
+        };
+    }, [involved, members, person, isAdult, other]);
 
-        return { income, expense, balance: income - expense };
-    }, [transactions]);
+    const child = useMemo(() => {
+        if (!person || isAdult) return null;
+        const forMe = involved.filter(t => t.type === "expense" && t.beneficiary_id === person.id);
+        return {
+            total: sum(forMe),
+            count: forMe.length,
+            byCategory: groupBy(forMe, t => t.categories?.name ?? "Altro"),
+            byPayer: groupBy(forMe, t => isSharedAccount(t.accounts)
+                ? accountLabel(t.accounts)
+                : members.find(m => m.id === t.payer_id)?.name ?? "Altro"),
+        };
+    }, [involved, members, person, isAdult]);
 
-    const chartData = useMemo(() => {
-        const start = startOfWeek(new Date(), { weekStartsOn: 1 });
-        const end = endOfWeek(new Date(), { weekStartsOn: 1 });
-        const days = eachDayOfInterval({ start, end });
-
-        return days.map(day => {
-            const dailyTx = transactions.filter(t => isSameDay(new Date(t.date), day));
-            const income = dailyTx.filter(t => t.type === 'income').reduce((acc, curr) => acc + Number(curr.amount), 0);
-            const expense = dailyTx.filter(t => t.type === 'expense').reduce((acc, curr) => acc + Number(curr.amount), 0);
-
-            return {
-                name: format(day, "ccc", { locale: it }),
-                income,
-                expense
-            };
-        });
-    }, [transactions]);
-
-    const topCategories = useMemo(() => {
-        const expenses = transactions.filter(t => t.type === 'expense');
-        const total = expenses.reduce((acc, curr) => acc + Number(curr.amount), 0);
-
-        const grouped = expenses.reduce((acc: any, curr) => {
-            const catName = curr.categories?.name || "Altro";
-            acc[catName] = (acc[catName] || 0) + Number(curr.amount);
-            return acc;
-        }, {});
-
-        return Object.entries(grouped)
-            .map(([label, amount]) => ({
-                label,
-                value: total > 0 ? Math.round((Number(amount) / total) * 100) : 0
-            }))
-            .sort((a, b) => b.value - a.value)
-            .slice(0, 4);
-    }, [transactions]);
+    const title = person ? `${person.name} in famiglia` : "In famiglia";
 
     return (
-        <div className="space-y-10 animate-up">
-            {/* Header: Back & Profile Info */}
-            <div className="flex flex-col md:flex-row md:items-end justify-between gap-6">
-                <div className="flex items-start gap-6">
-                    <Link href="/" className="w-14 h-14 bg-white border border-slate-100 rounded-2xl flex items-center justify-center text-slate-400 hover:text-indigo-600 transition-all shadow-sm">
-                        <ArrowLeft size={24} />
-                    </Link>
-                    <div>
-                        <div className="flex items-center gap-2 mb-1">
-                            <h1 className="text-4xl font-black text-slate-900 tracking-tight">{memberName}</h1>
-                            <CheckCircle2 size={24} className="text-indigo-500" />
-                        </div>
-                        <p className="text-slate-500 font-medium italic">Member Analytics & Expenditure Control</p>
-                    </div>
-                </div>
-                <div className="flex gap-3">
-                    <button className="flex items-center gap-2 px-5 py-3 bg-white border border-slate-100 rounded-xl text-xs font-black text-slate-400 uppercase tracking-widest hover:text-indigo-600 transition-all shadow-sm">
-                        <Download size={16} /> Export
-                    </button>
-                    <button className="flex items-center gap-2 px-5 py-3 bg-white border border-slate-100 rounded-xl text-xs font-black text-slate-400 uppercase tracking-widest hover:text-indigo-600 transition-all shadow-sm">
-                        <Share2 size={16} /> Share
-                    </button>
+        <div className="space-y-4 md:space-y-6 animate-up">
+            <div className="flex items-center gap-3">
+                <Link href="/" aria-label="Torna alla home"
+                    className="w-12 h-12 shrink-0 rounded-2xl bg-white border border-slate-200/70 flex items-center justify-center text-slate-600 active:bg-slate-100 hover:bg-slate-50">
+                    <ArrowLeft size={22} />
+                </Link>
+                <div className="min-w-0">
+                    <h1 className="text-2xl md:text-3xl font-extrabold text-slate-900 tracking-tight truncate">{title}</h1>
+                    <p className="text-sm text-slate-500">
+                        {person ? (isAdult ? "Quote, spese per la famiglia e tra adulti" : `Quanto si spende per ${person.name}`)
+                            : "Contributi alla vita familiare"}
+                    </p>
                 </div>
             </div>
 
-            {/* Quick Stats Grid */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 md:gap-8">
-                <MemberStat label="Uscite Mensili" value={stats.expense} icon={TrendingDown} color="rose" />
-                <MemberStat label="Entrate Mensili" value={stats.income} icon={TrendingUp} color="emerald" />
-                <MemberStat label="Saldo Disponibile" value={stats.balance} icon={Wallet} color="indigo" />
-            </div>
+            <MonthSwitcher value={month} onChange={setMonth} />
 
-            {/* Analysis Grid */}
-            <div className="grid grid-cols-1 xl:grid-cols-3 gap-4 md:gap-8">
-                <div className="xl:col-span-2 soft-card">
-                    <div className="flex items-center justify-between mb-10">
-                        <h3 className="text-xl font-black text-slate-900 flex items-center gap-3">
-                            <Activity size={20} className="text-indigo-500" />
-                            Trend di Spesa Personale
-                        </h3>
-                        <span className="bg-slate-50 text-[10px] font-black text-slate-400 px-3 py-1.5 rounded-lg uppercase tracking-[0.2em]">{format(new Date(), "MMMM yyyy", { locale: it })}</span>
-                    </div>
-                    <DashboardChart data={chartData} />
+            {isLoading ? (
+                <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                    <Skeleton className="h-40" /><Skeleton className="h-40" /><Skeleton className="h-64 lg:col-span-2" />
                 </div>
+            ) : !person ? (
+                <div className="soft-card">
+                    <EmptyState icon={UserX} title="Membro non trovato" text="Questa persona non fa parte della tua famiglia."
+                        action={<Link href="/" className="btn-primary">Torna alla home</Link>} />
+                </div>
+            ) : (
+                <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 lg:items-start">
+                    {adult && (
+                        <section className="soft-card">
+                            <h2 className="section-title mb-3">Il mese di {person.name}</h2>
+                            <div className="grid grid-cols-2 gap-3">
+                                <Stat label="Quote al conto comune" value={adult.quotas} tone="text-emerald-600" />
+                                <Stat label="Per famiglia e figli (suo conto)" value={adult.fromPersonal} />
+                                <Stat label="Per famiglia e figli (conto comune)" value={adult.fromShared} />
+                                <Stat label={`Spese per ${other?.name ?? "l'altro"}`} value={adult.forOther} />
+                                <Stat label={`Ricevute da ${other?.name ?? "l'altro"}`} value={adult.fromOther} />
+                                {(adult.settlementsPaid > 0 || adult.settlementsReceived > 0) && (
+                                    <Stat label="Pareggi versati / ricevuti"
+                                        text={`${formatEURCompact(adult.settlementsPaid)} / ${formatEURCompact(adult.settlementsReceived)}`} />
+                                )}
+                            </div>
+                        </section>
+                    )}
 
-                <div className="soft-card flex flex-col justify-between">
-                    <div>
-                        <h3 className="text-xl font-black text-slate-900 mb-8 underline decoration-indigo-200 decoration-4 underline-offset-4">Top Categories</h3>
-                        <div className="space-y-8">
-                            {topCategories.length > 0 ? (
-                                topCategories.map((cat, idx) => (
-                                    <CategoryRow
-                                        key={cat.label}
-                                        label={cat.label}
-                                        value={cat.value}
-                                        color={['bg-rose-500', 'bg-indigo-600', 'bg-emerald-500', 'bg-amber-400', 'bg-slate-400'][idx % 5]}
-                                    />
-                                ))
-                            ) : (
-                                <p className="text-sm font-bold text-slate-400 italic">Nessuna spesa registrata questo mese.</p>
-                            )}
-                        </div>
-                    </div>
-                    <div className="mt-10 p-5 bg-indigo-50 rounded-[1.5rem] border border-indigo-100/50">
-                        <p className="text-[10px] font-black text-indigo-400 uppercase tracking-widest mb-1">Financial Tip</p>
-                        <p className="text-xs font-bold text-indigo-700 leading-relaxed">Consider reduction in "Leisure" to boost monthly savings by 5%.</p>
-                    </div>
-                </div>
-            </div>
+                    {child && (
+                        <>
+                            <section className="soft-card">
+                                <h2 className="section-title">Speso per {person.name}</h2>
+                                <p className="text-3xl font-extrabold text-slate-900 tabular-nums mt-1">{formatEUR(child.total)}</p>
+                                <p className="text-sm text-slate-500">{child.count} spes{child.count === 1 ? "a" : "e"} nel mese</p>
+                                {child.byPayer.length > 0 && (
+                                    <div className="mt-4">
+                                        <h3 className="section-title mb-3">Chi ha pagato</h3>
+                                        <BarList items={child.byPayer} color="bg-sky-500" />
+                                    </div>
+                                )}
+                            </section>
+                            <section className="soft-card">
+                                <h2 className="section-title mb-3">Per categoria</h2>
+                                {child.byCategory.length ? <BarList items={child.byCategory} color="bg-amber-500" />
+                                    : <p className="text-sm text-slate-500">Nessuna spesa nel mese.</p>}
+                            </section>
+                        </>
+                    )}
 
-            {/* Transaction Log */}
-            <div className="soft-card p-0">
-                <div className="p-8 border-b border-slate-50">
-                    <h3 className="text-xl font-black text-slate-900 tracking-tighter">Detailed Logs</h3>
+                    <section className={`card px-4 py-2 ${adult ? "" : "lg:col-span-2"}`}>
+                        <h2 className="section-title pt-2 pb-1">Movimenti del mese</h2>
+                        {involved.length === 0 ? (
+                            <EmptyState icon={Inbox} title="Nessun movimento"
+                                text={`Nessun movimento di famiglia che riguardi ${person.name} in questo mese.`} />
+                        ) : (
+                            <div className="divide-y divide-slate-100">
+                                {involved.map(t => <MovementCard key={t.id} t={t} members={members} />)}
+                            </div>
+                        )}
+                    </section>
                 </div>
-                <div className="overflow-x-auto">
-                    <table className="w-full text-left">
-                        <thead>
-                            <tr className="bg-slate-50/50 text-[10px] font-black text-slate-400 uppercase tracking-widest text-left">
-                                <th className="px-6 md:px-8 py-5">Dettaglio</th>
-                                <th className="px-6 md:px-8 py-5 hidden sm:table-cell">Pagato da</th>
-                                <th className="px-6 md:px-8 py-5 hidden md:table-cell">Beneficiario</th>
-                                <th className="px-6 md:px-8 py-5 hidden lg:table-cell">Categoria</th>
-                                <th className="px-6 md:px-8 py-5 hidden sm:table-cell text-[11px] font-bold">Data</th>
-                                <th className="px-6 md:px-8 py-5 text-right">Valore</th>
-                            </tr>
-                        </thead>
-                        <tbody className="divide-y divide-slate-50">
-                            {transactions.map((tx) => (
-                                <tr key={tx.id} className="group hover:bg-slate-50/30 transition-colors">
-                                    <td className="px-6 md:px-8 py-5 font-black text-slate-700 text-sm group-hover:text-indigo-600 transition-colors">{tx.description || tx.categories?.name}</td>
-                                    <td className="px-6 md:px-8 py-5 hidden sm:table-cell">
-                                        <span className="text-[10px] font-black bg-slate-100 text-slate-400 px-3 py-1.5 rounded-lg uppercase">
-                                            {tx.payer?.name}
-                                        </span>
-                                    </td>
-                                    <td className="px-6 md:px-8 py-5 hidden md:table-cell">
-                                        <span className="text-[10px] font-black bg-indigo-50 text-indigo-400 px-3 py-1.5 rounded-lg uppercase">
-                                            {tx.beneficiary?.name || "Famiglia"}
-                                        </span>
-                                    </td>
-                                    <td className="px-6 md:px-8 py-5 hidden lg:table-cell">
-                                        <span className="text-[10px] font-black bg-slate-100 text-slate-400 px-3 py-1.5 rounded-lg uppercase">
-                                            {tx.categories?.name}
-                                        </span>
-                                    </td>
-                                    <td className="px-6 md:px-8 py-5 hidden sm:table-cell text-[11px] font-bold text-slate-300">
-                                        {format(new Date(tx.date), "dd MMM yyyy", { locale: it })}
-                                    </td>
-                                    <td className={`px-6 md:px-8 py-5 text-right font-black text-lg ${tx.type === 'income' ? 'text-emerald-600' : 'text-slate-800'}`}>
-                                        {tx.type === 'income' ? '+' : '-'}{Number(tx.amount).toLocaleString('it-IT', { style: 'currency', currency: 'EUR' })}
-                                    </td>
-                                </tr>
-                            ))}
-                        </tbody>
-                    </table>
-                </div>
-            </div>
+            )}
         </div>
     );
 }
 
-function MemberStat({ label, value, icon: Icon, color }: any) {
-    const colors: any = {
-        rose: "text-rose-600",
-        emerald: "text-emerald-600",
-        indigo: "text-indigo-600"
-    };
+function Stat({ label, value, text, tone = "text-slate-900" }: { label: string; value?: number; text?: string; tone?: string }) {
     return (
-        <div className="soft-card p-8 border-b-8 border-slate-50 hover:border-indigo-100 transition-all">
-            <div className="flex flex-col gap-6">
-                <div className="flex items-center justify-between">
-                    <p className="text-[10px] font-black text-slate-400 uppercase tracking-[0.2em]">{label}</p>
-                    <Icon size={20} className={colors[color]} />
-                </div>
-                <p className={`text-4xl font-black tracking-tighter ${colors[color]}`}>
-                    {value.toLocaleString('it-IT', { style: 'currency', currency: 'EUR' })}
-                </p>
-            </div>
-        </div>
-    );
-}
-
-function CategoryRow({ label, value, color }: any) {
-    return (
-        <div className="space-y-3">
-            <div className="flex justify-between items-center text-[10px] font-black uppercase tracking-widest text-slate-500">
-                <span>{label}</span>
-                <span>{value}%</span>
-            </div>
-            <div className="h-3 w-full bg-slate-100 rounded-full overflow-hidden p-0.5">
-                <div className={`h-full ${color} rounded-full`} style={{ width: `${value}%` }} />
-            </div>
+        <div className="rounded-2xl bg-slate-50 p-3">
+            <p className="text-xs font-semibold text-slate-500 leading-snug">{label}</p>
+            <p className={`text-lg font-extrabold tabular-nums mt-1 ${tone}`}>{text ?? formatEUR(value ?? 0)}</p>
         </div>
     );
 }

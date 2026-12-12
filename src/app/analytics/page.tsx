@@ -1,308 +1,239 @@
 "use client";
 
 import { useState, useEffect, useCallback, useMemo } from "react";
-import { supabase } from "@/lib/supabase";
-import { Transaction, MonthlySummary, Category } from "@/lib/types";
-import { format, startOfMonth, endOfMonth, eachDayOfInterval, addMonths, subMonths } from "date-fns";
-import { it } from "date-fns/locale";
 import dynamic from "next/dynamic";
+import { format, startOfMonth, endOfMonth, subMonths, getDaysInMonth, isSameMonth, isAfter } from "date-fns";
+import { it } from "date-fns/locale";
+import { BarChart3 } from "lucide-react";
+import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/context/AuthContext";
-import {
-    BarChart,
-    Bar,
-    XAxis,
-    YAxis,
-    CartesianGrid,
-    Tooltip,
-    ResponsiveContainer,
-    PieChart,
-    Pie,
-    Cell,
-    Legend
-} from 'recharts';
-import {
-    TrendingUp,
-    TrendingDown,
-    PieChart as PieIcon,
-    BarChart3,
-    Calendar,
-    Target,
-    ArrowUpRight,
-    ArrowDownRight,
-    ChevronLeft,
-    ChevronRight,
-    Activity
-} from "lucide-react";
+import type { FamilyMember, Transaction } from "@/lib/types";
+import { classify, isFamilyScope, isSettlement, isSharedAccount, accountLabel } from "@/lib/familyScope";
+import { formatEUR, formatEURCompact, monthKey } from "@/lib/format";
+import { PageHeader } from "@/components/ui/PageHeader";
+import { MonthSwitcher } from "@/components/ui/MonthSwitcher";
+import { EmptyState, Skeleton } from "@/components/ui/EmptyState";
+import { BarList, type BarItem } from "@/components/analytics/BarList";
+import { TREND_COLORS, type TrendPoint } from "@/components/analytics/TrendChart";
 
-// Using dynamic to prevent SSR issues with Recharts
-const ResponsiveContainerDynamic = dynamic(() => import("recharts").then(mod => mod.ResponsiveContainer), { ssr: false });
+const TrendChart = dynamic(() => import("@/components/analytics/TrendChart"), {
+    ssr: false,
+    loading: () => <Skeleton className="h-[220px]" />,
+});
+
+const sum = (txs: Transaction[]) => txs.reduce((a, t) => a + Number(t.amount), 0);
+
+/** Raggruppa per chiave mantenendo etichetta, ordinato per importo decrescente. */
+function groupBy(txs: Transaction[], keyOf: (t: Transaction) => { key: string; label: string }): BarItem[] {
+    const map = new Map<string, BarItem>();
+    for (const t of txs) {
+        const { key, label } = keyOf(t);
+        const cur = map.get(key) ?? { key, label, value: 0 };
+        cur.value += Number(t.amount);
+        map.set(key, cur);
+    }
+    return [...map.values()].sort((a, b) => b.value - a.value);
+}
 
 export default function AnalyticsPage() {
     const { member } = useAuth();
+    const [month, setMonth] = useState<Date>(new Date());
     const [transactions, setTransactions] = useState<Transaction[]>([]);
-    const [summary, setSummary] = useState<MonthlySummary[]>([]);
-    const [categories, setCategories] = useState<Category[]>([]);
-    const [isLoading, setIsLoading] = useState(true);
-    const [selectedMonth, setSelectedMonth] = useState<Date>(new Date());
+    const [members, setMembers] = useState<FamilyMember[]>([]);
+    // Chiave dell'ultimo caricamento completato: lo skeleton appare solo cambiando mese
+    const [loadedKey, setLoadedKey] = useState<string | null>(null);
+    const [error, setError] = useState<string | null>(null);
 
+    const familyId = member?.family_id;
 
+    const fetchData = useCallback(() => {
+        if (!familyId) return;
+        // 6 mesi: servono per l'andamento e per la media dei 3 mesi precedenti
+        const start = format(startOfMonth(subMonths(month, 5)), "yyyy-MM-dd");
+        const end = format(endOfMonth(month), "yyyy-MM-dd");
 
-    const fetchData = useCallback(async () => {
-        if (!member?.family_id) return;
-        setIsLoading(true);
-        const start = format(startOfMonth(selectedMonth), "yyyy-MM-dd");
-        const end = format(endOfMonth(selectedMonth), "yyyy-MM-dd");
+        return Promise.all([
+            supabase
+                .from("transactions")
+                .select("*, categories(name), accounts(name, owner_id)")
+                .eq("family_id", familyId)
+                .gte("date", start)
+                .lte("date", end)
+                .order("date", { ascending: false }),
+            supabase.from("family_members").select("*").eq("family_id", familyId),
+        ]).then(([txRes, memRes]) => {
+            setError(txRes.error || memRes.error ? "Impossibile caricare i dati. Riprova." : null);
+            setTransactions((txRes.data as Transaction[]) ?? []);
+            setMembers((memRes.data as FamilyMember[]) ?? []);
+            setLoadedKey(`${familyId}|${monthKey(month)}`);
+        });
+    }, [month, familyId]);
 
-        // Fetch with same inclusivity as Dashboard
-        let txQuery = supabase
-            .from("transactions")
-            .select("*, categories(name), accounts(id, name, owner_id)")
-            .gte("date", start)
-            .lte("date", end)
-            .order("date", { ascending: false });
-
-        if (member.family_id) {
-            txQuery = txQuery.or(`family_id.eq.${member.family_id},family_id.is.null`);
-        }
-
-        const { data: txData } = await txQuery;
-
-        const { data: sumData } = await supabase
-            .from("monthly_summary")
-            .select("*")
-            .eq("family_id", member.family_id)
-            .eq("month", format(selectedMonth, "yyyy-MM"));
-
-        const { data: cats } = await supabase
-            .from("categories")
-            .select("*")
-            .eq("family_id", member.family_id);
-
-        if (txData) setTransactions(txData as any);
-        if (sumData) setSummary(sumData as any);
-        if (cats) setCategories(cats);
-        setIsLoading(false);
-    }, [selectedMonth, member?.family_id]);
+    const isLoading = loadedKey !== `${familyId}|${monthKey(month)}`;
 
     useEffect(() => {
         fetchData();
+        const onChange = () => fetchData();
+        window.addEventListener("transactions-changed", onChange);
+        return () => window.removeEventListener("transactions-changed", onChange);
     }, [fetchData]);
 
-    // --- FAMILY BUDGET LOGIC ---
-    const familyTransactions = useMemo(() => {
-        return transactions.filter(t => {
-            const isJointAccount = t.accounts && t.accounts.owner_id === null;
-            const isMealVoucher = t.accounts?.name?.toLowerCase().includes('buoni pasto');
+    // Solo scope famiglia; i pareggi sono rimborsi tra adulti e non vanno contati come spesa
+    const scoped = useMemo(() => transactions.filter(t => isFamilyScope(t, members)), [transactions, members]);
+    const allSpending = useMemo(() => scoped.filter(t => t.type === "expense" && !isSettlement(t)), [scoped]);
+    // "Spese famiglia" = stessa definizione della Home: le spese di un adulto per l'altro
+    // non sono spese di famiglia (compaiono solo in "Per chi si è speso").
+    const spending = useMemo(() => allSpending.filter(t => classify(t, members) !== "cross"), [allSpending, members]);
+    const incomes = useMemo(() => scoped.filter(t => t.type === "income"), [scoped]);
 
-            if (t.type === 'income') {
-                return isJointAccount || isMealVoucher;
-            }
+    const mk = monthKey(month);
+    const monthSpending = useMemo(() => spending.filter(t => monthKey(t.date) === mk), [spending, mk]);
+    const monthAllSpending = useMemo(() => allSpending.filter(t => monthKey(t.date) === mk), [allSpending, mk]);
+    const monthIncome = useMemo(() => sum(incomes.filter(t => monthKey(t.date) === mk)), [incomes, mk]);
+    const monthTotal = sum(monthSpending);
 
-            // Exclude transfers (giroconto)
-            if (t.categories?.name?.toLowerCase().includes('giroconto')) return false;
+    const trend: TrendPoint[] = useMemo(() => Array.from({ length: 6 }, (_, i) => {
+        const d = subMonths(month, 5 - i);
+        const k = monthKey(d);
+        const label = format(d, "MMM", { locale: it });
+        return {
+            label: label.charAt(0).toUpperCase() + label.slice(1),
+            expense: Math.round(sum(spending.filter(t => monthKey(t.date) === k))),
+            income: Math.round(sum(incomes.filter(t => monthKey(t.date) === k))),
+        };
+    }), [spending, incomes, month]);
 
-            if (isJointAccount || isMealVoucher) return true;
-            if (t.beneficiary_id === null) return true; // Famiglia
-            if (t.beneficiary_id !== t.payer_id) return true; // Paid for someone else
+    const categories: BarItem[] = useMemo(() => {
+        const prevKeys = [1, 2, 3].map(n => monthKey(subMonths(month, n)));
+        const prev = spending.filter(t => prevKeys.includes(monthKey(t.date)));
+        const catKey = (t: Transaction) => ({ key: t.categories?.name ?? "Altro", label: t.categories?.name ?? "Altro" });
+        const cur = groupBy(monthSpending, catKey);
+        const prevAvg = new Map(groupBy(prev, catKey).map(i => [i.key, i.value / 3]));
+        return cur.map(i => ({ ...i, compare: prevAvg.get(i.key) ?? 0 }));
+    }, [spending, monthSpending, month]);
 
-            return false;
-        });
-    }, [transactions]);
+    const byBeneficiary: BarItem[] = useMemo(() => groupBy(monthAllSpending, t => {
+        if (!t.beneficiary_id) return { key: "family", label: "Famiglia" };
+        const m = members.find(x => x.id === t.beneficiary_id);
+        if (!m) return { key: "other", label: "Altro" };
+        if (m.role === "parent") return { key: m.id, label: `Per ${m.name}` };
+        return { key: m.id, label: m.name };
+    }), [monthAllSpending, members]);
 
-    // 1. Data per Giorno (Bar Chart) - Calculated from familyTransactions
-    const dailyData = useMemo(() => {
-        const days = eachDayOfInterval({
-            start: startOfMonth(selectedMonth),
-            end: endOfMonth(selectedMonth)
-        });
+    const byPayer: BarItem[] = useMemo(() => groupBy(monthAllSpending, t => {
+        if (isSharedAccount(t.accounts)) {
+            const l = accountLabel(t.accounts);
+            return { key: `acc-${l}`, label: l };
+        }
+        const m = members.find(x => x.id === t.payer_id);
+        return { key: t.payer_id ?? "?", label: m ? `${m.name} (conto suo)` : "Altro" };
+    }), [monthAllSpending, members]);
 
-        return days.map(d => {
-            const dKey = format(d, "yyyy-MM-dd");
-            const dLabel = format(d, "dd MMM", { locale: it });
+    const pace = useMemo(() => {
+        const now = new Date();
+        const days = getDaysInMonth(month);
+        if (isAfter(startOfMonth(month), now)) return null;
+        const current = isSameMonth(month, now);
+        const elapsed = current ? now.getDate() : days;
+        const avg = monthTotal / Math.max(1, elapsed);
+        return { avg, projection: current ? avg * days : monthTotal, current, remaining: days - elapsed };
+    }, [month, monthTotal]);
 
-            const dayTxs = familyTransactions.filter(t => format(new Date(t.date), "yyyy-MM-dd") === dKey);
-            const income = dayTxs.filter(t => t.type === 'income').reduce((acc, curr) => acc + Number(curr.amount), 0);
-            const expense = dayTxs.filter(t => t.type === 'expense').reduce((acc, curr) => acc + Number(curr.amount), 0);
-
-            return {
-                name: dLabel,
-                income,
-                expense,
-                balance: income - expense
-            };
-        });
-    }, [familyTransactions, selectedMonth]);
-
-    // 2. Data per Categoria (Pie Chart) - Solo Spese
-    const categoryData = useMemo(() => {
-        const expenses = familyTransactions.filter(t => t.type === 'expense');
-        const grouped = expenses.reduce((acc: any, curr) => {
-            const catName = curr.categories?.name || "Altro";
-            acc[catName] = (acc[catName] || 0) + Number(curr.amount);
-            return acc;
-        }, {});
-
-        return Object.entries(grouped)
-            .map(([name, value]) => ({ name, value: Number(value) }))
-            .sort((a, b) => b.value - a.value);
-    }, [familyTransactions]);
-
-    const COLORS = ['#6366f1', '#8b5cf6', '#ec4899', '#f43f5e', '#f59e0b', '#10b981', '#06b6d4'];
-
-    const totalMonthlyExpense = categoryData.reduce((acc, curr) => acc + curr.value, 0);
-
-    const currentMonthLabel = useMemo(() => {
-        return format(selectedMonth, "MMMM yyyy", { locale: it });
-    }, [selectedMonth]);
+    const isEmpty = !isLoading && monthSpending.length === 0 && monthIncome === 0;
 
     return (
-        <div className="space-y-10 animate-up">
-            <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
-                <div>
-                    <h1 className="text-4xl font-black text-slate-900 tracking-tight">Financial Intelligence</h1>
-                    <p className="text-slate-500 font-medium mt-1">Esplora i big data del tuo budget familiare.</p>
-                </div>
-                <div className="flex bg-white items-center gap-2 p-2 rounded-2xl shadow-sm border border-slate-100">
-                    <button
-                        onClick={() => setSelectedMonth(prev => subMonths(prev, 1))}
-                        className="p-1.5 rounded-xl hover:bg-slate-50 text-slate-400 hover:text-indigo-600 transition-colors"
-                    >
-                        <ChevronLeft size={20} />
-                    </button>
-                    <p className="text-slate-600 text-xs font-black flex items-center gap-2 uppercase tracking-widest min-w-[140px] justify-center">
-                        <Activity size={14} className="text-indigo-500" />
-                        {currentMonthLabel}
-                    </p>
-                    <button
-                        onClick={() => setSelectedMonth(prev => addMonths(prev, 1))}
-                        className="p-1.5 rounded-xl hover:bg-slate-50 text-slate-400 hover:text-indigo-600 transition-colors"
-                    >
-                        <ChevronRight size={20} />
-                    </button>
-                </div>
-            </div>
+        <div className="space-y-4 md:space-y-6 animate-up">
+            <PageHeader title="Analisi" subtitle="Solo spese di famiglia, figli e conto comune" />
+            <MonthSwitcher value={month} onChange={setMonth} />
 
-            {/* Yearly Overview Section */}
-            <div className="grid grid-cols-1 lg:grid-cols-3 gap-8">
-                {/* 1. Bar Chart: Monthly Comparison */}
-                <div className="lg:col-span-2 soft-card">
-                    <div className="flex items-center justify-between mb-10">
-                        <div className="flex items-center gap-3">
-                            <div className="w-10 h-10 bg-indigo-50 text-indigo-600 rounded-xl flex items-center justify-center">
-                                <BarChart3 size={20} />
-                            </div>
-                            <h3 className="text-xl font-black text-slate-900 tracking-tight">Confronto Entrate vs Uscite</h3>
-                        </div>
-                    </div>
-                    <div className="h-[400px] w-full">
-                        <ResponsiveContainer width="100%" height="100%">
-                            <BarChart data={dailyData} margin={{ top: 20, right: 30, left: 0, bottom: 0 }}>
-                                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="#f1f5f9" />
-                                <XAxis dataKey="name" axisLine={false} tickLine={false} tick={{ fill: '#94a3b8', fontSize: 12, fontWeight: 700 }} />
-                                <YAxis axisLine={false} tickLine={false} tick={{ fill: '#94a3b8', fontSize: 12 }} />
-                                <Tooltip
-                                    contentStyle={{ borderRadius: '16px', border: 'none', boxShadow: '0 20px 25px -5px rgba(0,0,0,0.1)', fontWeight: 'bold' }}
-                                    cursor={{ fill: '#f8fafc' }}
-                                />
-                                <Legend iconType="circle" wrapperStyle={{ paddingTop: '20px', fontSize: '12px', fontWeight: 'bold', color: '#64748b' }} />
-                                <Bar dataKey="income" name="Entrate" fill="#10b981" radius={[6, 6, 0, 0]} barSize={20} />
-                                <Bar dataKey="expense" name="Uscite" fill="#f43f5e" radius={[6, 6, 0, 0]} barSize={20} />
-                            </BarChart>
-                        </ResponsiveContainer>
-                    </div>
-                </div>
+            {error && <p className="soft-card text-sm font-semibold text-rose-600">{error}</p>}
 
-                {/* 2. Breakdown: Key Stats & Categories Info */}
-                <div className="space-y-8">
-                    <div className="soft-card bg-indigo-600 text-white border-transparent">
-                        <div className="flex items-center justify-between mb-6">
-                            <p className="text-[10px] font-black uppercase tracking-[0.2em] opacity-70">Focus Risparmio Mensile</p>
-                            <Target size={20} className="opacity-70" />
-                        </div>
-                        <h2 className="text-4xl font-black tracking-tighter mb-2">€ {dailyData.reduce((acc, curr) => acc + curr.balance, 0).toLocaleString('it-IT')}</h2>
-                        <div className="flex items-center gap-2 text-sm font-bold bg-white/10 w-fit px-3 py-1 rounded-full">
-                            <ArrowUpRight size={14} />
-                            +18% focus target
-                        </div>
+            {isLoading ? (
+                <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
+                    <Skeleton className="h-28" />
+                    <Skeleton className="h-28" />
+                    <Skeleton className="h-72" />
+                    <Skeleton className="h-72" />
+                </div>
+            ) : (
+                <>
+                    {/* KPI */}
+                    <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                        <Kpi label="Spese famiglia" value={formatEURCompact(monthTotal)} />
+                        <Kpi label="Entrate comuni" value={formatEURCompact(monthIncome)} tone="text-emerald-600" />
+                        <Kpi label="Media al giorno" value={pace ? formatEUR(pace.avg) : "—"} />
+                        <Kpi
+                            label={pace?.current ? "Proiezione fine mese" : "Totale mese"}
+                            value={pace ? formatEURCompact(pace.projection) : "—"}
+                            hint={pace?.current ? `mancano ${pace.remaining} giorni` : undefined}
+                        />
                     </div>
 
-                    <div className="soft-card">
-                        <h3 className="text-lg font-black text-slate-800 mb-6 flex items-center gap-2">
-                            <PieIcon size={18} className="text-purple-500" />
-                            Distribuzione Spese
-                        </h3>
-                        <div className="space-y-4">
-                            {categoryData.slice(0, 5).map((cat, idx) => (
-                                <div key={cat.name} className="flex flex-col gap-1.5">
-                                    <div className="flex justify-between text-xs font-black">
-                                        <span className="text-slate-500">{cat.name}</span>
-                                        <span className="text-slate-800">€ {cat.value.toLocaleString('it-IT')}</span>
-                                    </div>
-                                    <div className="h-1.5 w-full bg-slate-50 rounded-full overflow-hidden">
-                                        <div
-                                            className="h-full rounded-full transition-all duration-1000"
-                                            style={{
-                                                width: `${(cat.value / totalMonthlyExpense) * 100}%`,
-                                                backgroundColor: COLORS[idx % COLORS.length]
-                                            }}
-                                        />
-                                    </div>
-                                </div>
-                            ))}
-                        </div>
-                    </div>
-                </div>
-            </div>
-
-            {/* Lower Grid: Pie Chart & Category Deep Dive */}
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-8">
-                <div className="soft-card flex flex-col items-center justify-center min-h-[500px]">
-                    <h3 className="text-xl font-black text-slate-900 mb-6 self-start w-full">Composizione Portafoglio Uscite</h3>
-                    <div className="h-[350px] w-full">
-                        <ResponsiveContainer width="100%" height="100%">
-                            <PieChart>
-                                <Pie
-                                    data={categoryData}
-                                    cx="50%"
-                                    cy="50%"
-                                    innerRadius={80}
-                                    outerRadius={120}
-                                    paddingAngle={8}
-                                    dataKey="value"
-                                >
-                                    {categoryData.map((entry, index) => (
-                                        <Cell key={`cell-${index}`} fill={COLORS[index % COLORS.length]} />
-                                    ))}
-                                </Pie>
-                                <Tooltip
-                                    contentStyle={{ borderRadius: '16px', border: 'none', boxShadow: '0 10px 15px -3px rgba(0,0,0,0.1)', fontWeight: 'bold' }}
-                                />
-                                <Legend verticalAlign="bottom" align="center" iconType="circle" />
-                            </PieChart>
-                        </ResponsiveContainer>
-                    </div>
-                </div>
-
-                <div className="soft-card">
-                    <h3 className="text-xl font-black text-slate-900 mb-8">Dettaglio Categorie</h3>
-                    <div className="grid grid-cols-2 gap-4">
-                        {categoryData.map((cat, idx) => (
-                            <div key={cat.name} className="p-5 bg-slate-50/50 rounded-2xl border border-slate-50 hover:border-indigo-100/50 hover:bg-white transition-all group">
-                                <div className="flex items-center justify-between mb-3">
-                                    <div className="w-8 h-8 rounded-lg flex items-center justify-center text-white text-xs font-black shadow-sm" style={{ backgroundColor: COLORS[idx % COLORS.length] }}>
-                                        {cat.name[0]}
-                                    </div>
-                                    <span className="text-[10px] font-black text-emerald-500 uppercase tracking-widest flex items-center gap-0.5">
-                                        <ArrowDownRight size={10} /> Optimal
+                    <div className="grid grid-cols-1 gap-4 lg:grid-cols-2 lg:items-start">
+                        <section className="soft-card lg:col-span-2">
+                            <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+                                <h2 className="section-title">Ultimi 6 mesi</h2>
+                                <div className="flex items-center gap-3 text-xs font-semibold text-slate-600">
+                                    <span className="inline-flex items-center gap-1.5">
+                                        <span className="w-2.5 h-2.5 rounded-sm" style={{ background: TREND_COLORS.expense }} /> Spese famiglia
+                                    </span>
+                                    <span className="inline-flex items-center gap-1.5">
+                                        <span className="w-2.5 h-2.5 rounded-sm" style={{ background: TREND_COLORS.income }} /> Entrate comuni
                                     </span>
                                 </div>
-                                <p className="text-xs font-black text-slate-400 uppercase tracking-widest">{cat.name}</p>
-                                <p className="text-lg font-black text-slate-800 mt-1">€ {cat.value.toLocaleString('it-IT')}</p>
                             </div>
-                        ))}
+                            <TrendChart data={trend} />
+                            <p className="text-xs text-slate-500 mt-2">
+                                Entrate comuni = quote versate e altre entrate sul conto cointestato e sui buoni pasto.
+                            </p>
+                        </section>
+
+                        {isEmpty ? (
+                            <div className="soft-card lg:col-span-2">
+                                <EmptyState icon={BarChart3} title="Nessun movimento di famiglia"
+                                    text="In questo mese non ci sono spese o entrate familiari registrate." />
+                            </div>
+                        ) : (
+                            <>
+                                <section className="soft-card">
+                                    <h2 className="section-title">Categorie del mese</h2>
+                                    <p className="text-xs text-slate-500 mt-0.5 mb-4">
+                                        La tacca scura è la media dei 3 mesi precedenti; in rosso le voci in aumento.
+                                    </p>
+                                    {categories.length ? <BarList items={categories} compareLabel="media 3 mesi" />
+                                        : <p className="text-sm text-slate-500">Nessuna spesa nel mese.</p>}
+                                </section>
+
+                                <div className="space-y-4">
+                                    <section className="soft-card">
+                                        <h2 className="section-title mb-4">Per chi si è speso</h2>
+                                        <BarList items={byBeneficiary} color="bg-amber-500" />
+                                    </section>
+                                    <section className="soft-card">
+                                        <h2 className="section-title mb-4">Chi ha pagato</h2>
+                                        <BarList items={byPayer} color="bg-sky-500" />
+                                        {monthTotal > 0 && (
+                                            <p className="text-xs text-slate-500 mt-3">
+                                                {byPayer.map(p => `${p.label} ${Math.round((p.value / monthTotal) * 100)}%`).join(" · ")}
+                                            </p>
+                                        )}
+                                    </section>
+                                </div>
+                            </>
+                        )}
                     </div>
-                </div>
-            </div>
+                </>
+            )}
+        </div>
+    );
+}
+
+function Kpi({ label, value, hint, tone = "text-slate-900" }: { label: string; value: string; hint?: string; tone?: string }) {
+    return (
+        <div className="soft-card">
+            <p className="text-xs font-bold uppercase tracking-wide text-slate-500">{label}</p>
+            <p className={`text-xl md:text-2xl font-extrabold tabular-nums mt-1 ${tone}`}>{value}</p>
+            {hint && <p className="text-xs text-slate-500 mt-0.5">{hint}</p>}
         </div>
     );
 }

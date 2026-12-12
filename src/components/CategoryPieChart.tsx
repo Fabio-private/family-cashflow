@@ -1,54 +1,43 @@
 "use client";
 
-import { ResponsiveContainer, PieChart, Pie, Cell, Tooltip, Legend } from 'recharts';
+import { PieChart, Pie, Cell } from "recharts";
 
 interface CategoryPieChartProps {
     data: {
         name: string;
         value: number;
-        color: string;
+        color?: string;
     }[];
+    /** Lato del donut in px (default 128) */
+    size?: number;
 }
 
-const COLORS = ['#6366f1', '#10b981', '#f59e0b', '#f43f5e', '#8b5cf6', '#ec4899', '#06b6d4'];
+const COLORS = ["#6366f1", "#10b981", "#f59e0b", "#f43f5e", "#8b5cf6", "#06b6d4", "#ec4899"];
 
-export default function CategoryPieChart({ data }: CategoryPieChartProps) {
+/**
+ * Donut compatto e statico (niente tooltip/legenda: su mobile il dettaglio è
+ * nelle barre sotto). Dimensione fissa: evita ResponsiveContainer e i suoi
+ * warning di misura 0 durante il caricamento.
+ */
+export default function CategoryPieChart({ data, size = 128 }: CategoryPieChartProps) {
+    const thickness = Math.max(12, Math.round(size * 0.14));
     return (
-        <div className="h-[350px] w-full">
-            <ResponsiveContainer width="100%" height="100%">
-                <PieChart>
-                    <Pie
-                        data={data}
-                        cx="50%"
-                        cy="50%"
-                        innerRadius={80}
-                        outerRadius={120}
-                        paddingAngle={5}
-                        dataKey="value"
-                    >
-                        {data.map((entry, index) => (
-                            <Cell key={`cell-${index}`} fill={entry.color || COLORS[index % COLORS.length]} stroke="none" />
-                        ))}
-                    </Pie>
-                    <Tooltip
-                        formatter={(value: number | undefined) => value !== undefined ? `€${value.toLocaleString('it-IT')}` : '€0'}
-                        contentStyle={{
-                            borderRadius: '16px',
-                            border: 'none',
-                            boxShadow: '0 10px 15px -3px rgba(0,0,0,0.1)',
-                            fontSize: '12px',
-                            fontWeight: '600'
-                        }}
-                    />
-                    <Legend
-                        verticalAlign="bottom"
-                        height={36}
-                        formatter={(value, entry: any) => (
-                            <span className="text-slate-600 font-bold text-xs uppercase tracking-wider">{value}</span>
-                        )}
-                    />
-                </PieChart>
-            </ResponsiveContainer>
-        </div>
+        <PieChart width={size} height={size} aria-hidden>
+            <Pie
+                data={data}
+                cx="50%"
+                cy="50%"
+                innerRadius={size / 2 - thickness}
+                outerRadius={size / 2}
+                paddingAngle={data.length > 1 ? 2 : 0}
+                dataKey="value"
+                stroke="none"
+                isAnimationActive={false}
+            >
+                {data.map((entry, index) => (
+                    <Cell key={`cell-${index}`} fill={entry.color || COLORS[index % COLORS.length]} />
+                ))}
+            </Pie>
+        </PieChart>
     );
 }

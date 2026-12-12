@@ -1,5 +1,9 @@
 import * as XLSX from 'xlsx';
 import { BankTransaction } from './types';
+import { fixSheetRange } from './statement/parseStatement';
+
+/** Importo: "-12", "12,50", "1.234,56", "1,234.56", "+30.00" */
+const AMOUNT_RE = /^[-+]?(\d{1,3}([.,]\d{3})+|\d+)([.,]\d+)?$/;
 
 /**
  * Parse Excel file from Fideuram bank statements
@@ -15,9 +19,10 @@ export async function parseExcelFile(file: File): Promise<BankTransaction[]> {
                 const workbook = XLSX.read(data, { type: 'binary' });
                 const sheetName = workbook.SheetNames[0];
                 const worksheet = workbook.Sheets[sheetName];
+                fixSheetRange(worksheet);
 
                 // Convert to array of arrays
-                const rows: any[][] = XLSX.utils.sheet_to_json(worksheet, {
+                const rows: (string | number | null)[][] = XLSX.utils.sheet_to_json(worksheet, {
                     header: 1,
                     raw: false,
                     defval: null
@@ -34,7 +39,7 @@ export async function parseExcelFile(file: File): Promise<BankTransaction[]> {
                     if (!row || row.every(cell => !cell)) continue;
 
                     // Try to find date, description and amount by scanning all columns
-                    let dateStr: string | null = null;
+                    let dateStr: string | number | null = null;
                     let description = '';
                     let amountStr: string | number | null = null;
 
@@ -56,7 +61,7 @@ export async function parseExcelFile(file: File): Promise<BankTransaction[]> {
                         }
 
                         // Try to identify if it's an amount (number with possible - sign, comma/dot decimal)
-                        if (!amountStr && cellStr.match(/^-?\d+[.,]?\d*$/)) {
+                        if (!amountStr && AMOUNT_RE.test(cellStr.replace(/[€\s]/g, ''))) {
                             const parsedAmount = parseAmountString(cell);
                             if (!isNaN(parsedAmount) && parsedAmount !== 0) {
                                 amountStr = cell;
@@ -131,10 +136,10 @@ function parseDateString(dateStr: string | number): string | null {
             return `${year}-${month.padStart(2, '0')}-${day.padStart(2, '0')}`;
         }
 
-        // Try parsing as Date
+        // Try parsing as Date (formattata in ora LOCALE: toISOString() è UTC e può slittare di un giorno)
         const date = new Date(str);
         if (!isNaN(date.getTime())) {
-            return date.toISOString().split('T')[0];
+            return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, '0')}-${String(date.getDate()).padStart(2, '0')}`;
         }
 
         return null;
@@ -150,10 +155,23 @@ function parseAmountString(amountStr: string | number): number {
     if (typeof amountStr === 'number') return amountStr;
     if (!amountStr) return NaN;
 
-    // Remove currency symbols, spaces, and convert comma to dot
-    const cleaned = String(amountStr)
-        .replace(/[€$£\s]/g, '')
-        .replace(',', '.');
+    // Remove currency symbols and spaces
+    let cleaned = String(amountStr).replace(/[€$£\s]/g, '');
+
+    // Gestisce sia "1.234,56" (it) sia "1,234.56" (en): il separatore decimale è l'ultimo
+    // tra '.' e ','; l'altro è il separatore delle migliaia. (Prima "1.234,56" diventava 1.234.)
+    const lastDot = cleaned.lastIndexOf('.');
+    const lastComma = cleaned.lastIndexOf(',');
+    if (lastDot !== -1 && lastComma !== -1) {
+        const dec = lastDot > lastComma ? '.' : ',';
+        const thousands = dec === '.' ? ',' : '.';
+        cleaned = cleaned.split(thousands).join('').replace(dec, '.');
+    } else if (lastComma !== -1) {
+        // Solo virgole: più occorrenze = migliaia, una sola = decimali
+        cleaned = (cleaned.match(/,/g)!.length > 1) ? cleaned.split(',').join('') : cleaned.replace(',', '.');
+    } else if (lastDot !== -1 && cleaned.match(/\./g)!.length > 1) {
+        cleaned = cleaned.split('.').join('');
+    }
 
     return parseFloat(cleaned);
 }
