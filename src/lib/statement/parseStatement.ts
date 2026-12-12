@@ -251,6 +251,9 @@ export function cleanMerchant(input: string): string {
     if (presso && /^effettuat/i.test(s)) s = presso[1];
 
     s = s
+        .replace(/\([a-z]{2}\)/gi, " ") // "(ra)" sigla provincia
+        .replace(/\.(?:euo?|com|it)\d{4,}\b/gi, "") // "Bolt.euo2612101220"
+        .replace(/\s+(?:via|viale|v\.le|piazza|p\.za|p\.zza|corso|c\.so|largo|strada|loc\.?)\s.*$/i, "") // indirizzo
         .replace(/\s*carta\s*n\.?\s*\d.*$/i, "") // "Carta N.4138 XXXX…" e tutto ciò che segue
         .replace(/\bABI\s*\d.*$/i, "")
         .replace(/\bCOD\.?\s*\d.*$/i, "")
@@ -268,7 +271,9 @@ export function cleanMerchant(input: string): string {
     tokens = tokens.filter((t, i) => !(i === tokens.length - 1 && /\.\.+$/.test(t)));
     tokens = tokens
         .map(t => t.replace(/\.+$/, ""))
-        .filter(t => t && !/^\d+([/.-]\d+)*$/.test(t) && !/^n\.?\d*$/i.test(t) && !/^#\d+$/.test(t));
+        .filter(t => t && !/^\d+([/.-]\d+)*$/.test(t) && !/^n\.?\d*$/i.test(t) && !/^#\d+$/.test(t))
+        // codici punto vendita misti lettere+cifre ("IT0494", "I049", "SUD45"), tranne la prima parola
+        .filter((t, i) => i === 0 || !(/\d/.test(t) && /[a-z]/i.test(t)));
 
     // Coda: città, suffissi societari, indirizzi troncati (lasciando almeno una parola)
     const isNoise = (t: string) => CITIES.has(t.toLowerCase()) || TRAILING_NOISE.has(t.toLowerCase());
@@ -307,11 +312,35 @@ function extractCounterparty(text: string): string | null {
     return null;
 }
 
+/** Toglie forme societarie e il token troncato finale ("Amazon Payments Europe S.C.A. AMAZO"). */
+function stripCompany(name: string): string {
+    return String(name ?? "")
+        .replace(/\b(s\.?\s?c\.?\s?a|s\.?\s?p\.?\s?a|s\.?\s?r\.?\s?l|s\.?\s?a\.?\s?r\.?\s?l|s\.?\s?n\.?\s?c|s\.?\s?a\.?\s?s|societa'?\b.*|soc\.?\s?coop.*|eu\s+s\.?\s?a\.?\s?r\.?\s?l)\.?(?=\s|$).*$/i, "")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
 /** Sceglie tra "Operazione" e "Dettagli" il testo che contiene l'esercente e lo pulisce. */
 export function pickMerchant(operation: string, details: string): string {
     const op = String(operation ?? "").trim();
     const det = String(details ?? "").trim();
     const both = `${op} ${det}`;
+
+    // Addebito diretto SDD: "Addebito Diretto Disposto A Favore Di SORGENIA S P A MANDATO …" / "Nome Sorgenia S P A Mandato …"
+    const sdd = /addebito diretto/i.test(op)
+        ? (op.match(/a favore di\s+(.+?)(?:\s+mandato\b|$)/i) ?? det.match(/\bnome\s+(.+?)(?:\s+mandato\b|$)/i))
+        : null;
+    if (sdd) {
+        const name = cleanMerchant(stripCompany(sdd[1]));
+        if (name) return name;
+    }
+    // Bonifico ricevuto: "Bonifico (Istantaneo) Disposto Da BALDI GIULIA" (si usa SOLO il mittente:
+    // nel dettaglio il beneficiario è il conto cointestato, con entrambi i nomi)
+    const inbound = op.match(/^bonifico(?:\s+istantaneo)?\s+disposto\s+da\s+(.+)$/i);
+    if (inbound) return `Bonifico da ${cleanMerchant(stripCompany(inbound[1]))}`;
+    const outbound = op.match(/^bonifico(?:\s+istantaneo)?\s+disposto\s+a\s+favore\s+di\s+(.+)$/i);
+    if (outbound) return `Bonifico a ${cleanMerchant(stripCompany(outbound[1]))}`;
+    if (/^prelievo\b/i.test(op)) return "Prelievo contanti";
 
     if (/\b(bonifico|giroconto|girofondi|sepa credit|accredito)\b/i.test(both) && !/\bpresso\b/i.test(det)) {
         const cp = extractCounterparty(det) ?? extractCounterparty(op);
@@ -404,10 +433,31 @@ function withRange(rows: StatementRow[], source: ParsedStatement["source"]): Par
     return { rows, source, from: dates[0] ?? null, to: dates[dates.length - 1] ?? null };
 }
 
+/**
+ * Ricalcola l'area del foglio dalle celle reali. Gli export Fideuram dichiarano
+ * un'area sbagliata (es. A1:J33 con 370+ righe): senza questo si leggerebbero
+ * solo le prime righe dell'estratto.
+ */
+export function fixSheetRange(ws: XLSX.WorkSheet): void {
+    let maxR = -1, maxC = -1;
+    for (const k of Object.keys(ws)) {
+        if (k.startsWith("!")) continue;
+        const { r, c } = XLSX.utils.decode_cell(k);
+        if (r > maxR) maxR = r;
+        if (c > maxC) maxC = c;
+    }
+    if (maxR < 0) return;
+    const declared = ws["!ref"] ? XLSX.utils.decode_range(ws["!ref"]) : null;
+    if (!declared || declared.e.r < maxR || declared.e.c < maxC) {
+        ws["!ref"] = XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: Math.max(maxR, declared?.e.r ?? 0), c: Math.max(maxC, declared?.e.c ?? 0) } });
+    }
+}
+
 /** Prima sheet del workbook come matrice di celle grezze (date come seriali, importi come numeri). */
 export function workbookToRows(wb: XLSX.WorkBook): Cell[][] {
     const out: Cell[][] = [];
     for (const name of wb.SheetNames) {
+        fixSheetRange(wb.Sheets[name]);
         const rows = XLSX.utils.sheet_to_json<Cell[]>(wb.Sheets[name], { header: 1, raw: true, defval: null, blankrows: false });
         if (rows.length) return rows;
         out.push(...rows);

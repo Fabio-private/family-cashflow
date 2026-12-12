@@ -1,5 +1,6 @@
 import * as XLSX from 'xlsx';
 import { BankTransaction } from './types';
+import { fixSheetRange } from './statement/parseStatement';
 
 /** Importo: "-12", "12,50", "1.234,56", "1,234.56", "+30.00" */
 const AMOUNT_RE = /^[-+]?(\d{1,3}([.,]\d{3})+|\d+)([.,]\d+)?$/;
@@ -18,6 +19,7 @@ export async function parseExcelFile(file: File): Promise<BankTransaction[]> {
                 const workbook = XLSX.read(data, { type: 'binary' });
                 const sheetName = workbook.SheetNames[0];
                 const worksheet = workbook.Sheets[sheetName];
+                fixSheetRange(worksheet);
 
                 // Convert to array of arrays
                 const rows: (string | number | null)[][] = XLSX.utils.sheet_to_json(worksheet, {

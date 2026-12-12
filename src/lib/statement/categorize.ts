@@ -211,12 +211,12 @@ const RULES: KeywordRule[] = [
         concept: "transport", reason: "Carburante/trasporti",
         keywords: ["eni", "enilive", "q8", "esso", "ip", "tamoil", "agip", "api", "gpl", "metano", "distributore", "carburanti",
             "carburante", "benzina", "stazione di servizio", "autostrade", "autostrada", "telepass", "trenitalia", "italo",
-            "parcheggio", "parking", "easypark", "mycicero", "start romagna", "taxi", "uber", "freenow", "ryanair", "easyjet",
+            "parcheggio", "parking", "easypark", "mycicero", "start romagna", "taxi", "uber", "freenow", "bolt", "welcomepickups", "cabify", "lyft", "ryanair", "easyjet",
             "officina", "gommista", "revisione", "autolavaggio"],
     },
     {
         concept: "leisure", reason: "Abbonamento/svago",
-        keywords: ["netflix", "spotify", "disney", "disney plus", "prime video", "dazn", "now tv", "nowtv", "sky", "cinema",
+        keywords: ["netflix", "spotify", "spotifyit", "bagno", "lido", "beach", "stabilimento balneare", "piscina", "hotel", "albergo", "b&b", "airbnb", "booking", "agriturismo", "campeggio", "disney", "disney plus", "prime video", "dazn", "now tv", "nowtv", "sky", "cinema",
             "uci", "the space", "apple com bill", "itunes", "google play", "playstation", "nintendo", "steam", "youtube",
             "teatro", "museo", "parco", "mirabilandia", "piscina", "palestra"],
     },
@@ -230,7 +230,7 @@ const RULES: KeywordRule[] = [
         concept: "bills", reason: "Bolletta",
         keywords: ["enel", "hera", "a2a", "iren", "plenitude", "sorgenia", "edison", "acea", "acqua", "gas", "luce",
             "condominio", "tim", "vodafone", "iliad", "fastweb", "windtre", "wind", "ho mobile", "kena", "very mobile",
-            "tari", "bolletta"],
+            "tari", "bolletta", "octopus", "octopus energy", "e on", "eon", "illumia", "engie", "green network"],
     },
     {
         concept: "kids", reason: "Figli",
@@ -377,9 +377,13 @@ export function createCategorizer(ctx: CategorizeContext) {
 
         // 1. Entrate riconoscibili dal testo
         if (type === "income") {
+            // Se il mittente è noto ("Bonifico da X") si guarda solo quello: nel dettaglio
+            // del bonifico compaiono come beneficiari entrambi i genitori.
+            const sender = row.merchant.match(/^bonifico da\s+(.+)$/i)?.[1];
+            const senderHay = sender ? haystack(sender) : hay;
             const parent = parents.find(p => {
                 const n = normText(p.name).replace(/[^a-z0-9 ]+/g, " ").trim();
-                return n.length >= 2 && hasWord(hay, n);
+                return n.length >= 2 && hasWord(senderHay, n);
             });
             const isTransfer = /( giroconto | girofondi | quota | ricarica | versamento )/.test(hay);
             if (parent || isTransfer) {
@@ -398,7 +402,7 @@ export function createCategorizer(ctx: CategorizeContext) {
             if (/( stipendio | emolumenti | retribuzione | cedolino )/.test(hay)) {
                 return make(type, resolve("salary"), { ...base, confidence: "medium", reason: "Stipendio", source: "income" });
             }
-            if (/( rimborso | storno | cashback | reso )/.test(hay)) {
+            if (/( rimborso | storno | cashback | reso )/.test(hay) || AMAZON_RE.test(hay)) {
                 return make(type, resolve("refund"), { ...base, confidence: "medium", reason: "Rimborso", source: "income" });
             }
         }

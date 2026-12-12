@@ -5,7 +5,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as XLSX from "xlsx";
-import { parseStatementData, parseStatementRows, excelSerialToISO, type StatementRow } from "../src/lib/statement/parseStatement";
+import { parseStatementData, parseStatementRows, excelSerialToISO, fixSheetRange, type StatementRow } from "../src/lib/statement/parseStatement";
 import { createCategorizer, type CategoryLike, type HistoryItem, type MemberLike } from "../src/lib/statement/categorize";
 import { dedupeRows, type ExistingTx } from "../src/lib/statement/dedupe";
 
@@ -32,7 +32,7 @@ for (const r of parsed.rows) {
         `${r.date} ${eur(r.amount)}  ${r.merchant.padEnd(26)} carta:${(r.cardSuffix ?? "--").padEnd(3)} ${r.booked ? "   " : "[A]"} ${r.bankCategory}`,
     );
 }
-check(parsed.rows.length === 13, "13 movimenti letti");
+check(parsed.rows.length === 63, "63 movimenti letti (come dichiarato nel file, area del foglio corretta)");
 check(parsed.rows[0].date === "2026-01-31", "seriale 46053 → 2026-01-31");
 const merchants = parsed.rows.map(r => r.merchant);
 for (const m of ["Esselunga", "Netflix", "Farmacia Comunale", "Lidl", "Conad Superstore Galil", "Amazon", "Papilla Bio", "D224", "Eurospar"]) {
@@ -43,9 +43,10 @@ check(parsed.rows.find(r => r.merchant === "Farmacia Comunale")?.cardSuffix === 
 
 // Stesso file letto con raw:false (date "1/31/26" in formato US)
 const wb = XLSX.read(buf, { type: "buffer" });
+fixSheetRange(wb.Sheets[wb.SheetNames[0]]);
 const textRows = XLSX.utils.sheet_to_json<(string | null)[]>(wb.Sheets[wb.SheetNames[0]], { header: 1, raw: false, defval: null });
 const parsedText = parseStatementRows(textRows);
-check(!!parsedText && parsedText.rows.length === 13 && parsedText.rows.every((r, i) => r.date === parsed.rows[i].date && r.amount === parsed.rows[i].amount),
+check(!!parsedText && parsedText.rows.length === 63 && parsedText.rows.every((r, i) => r.date === parsed.rows[i].date && r.amount === parsed.rows[i].amount),
     "date testuali M/d/yy e importi stringa → stesso risultato");
 // CSV italiano con Dare/Avere
 const csv = "Estratto conto\n\nData;Descrizione;Dare;Avere\n05/02/2026;PAGAMENTO POS ESSELUNGA MILANO;12,50;\n06/02/2026;BONIFICO DA FABIO ROSSI QUOTA;;600,00\n";
