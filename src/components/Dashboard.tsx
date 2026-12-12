@@ -5,7 +5,7 @@ import { format, subMonths } from "date-fns";
 import { AlertCircle, Plus, ReceiptText } from "lucide-react";
 import { useAuth } from "@/context/AuthContext";
 import { supabase } from "@/lib/supabase";
-import { formatMonthLabel } from "@/lib/format";
+import { formatMonthLabel, monthKey } from "@/lib/format";
 import { accountLabel, isJointAccount } from "@/lib/familyScope";
 import {
     buildContribution,
@@ -28,6 +28,7 @@ import { KpiGrid } from "./dashboard/KpiGrid";
 import { CategoryBreakdown } from "./dashboard/CategoryBreakdown";
 import { BeneficiaryBreakdown } from "./dashboard/BeneficiaryBreakdown";
 import { RecentTransactions } from "./dashboard/RecentTransactions";
+import { JointStatementCard } from "./dashboard/JointStatementCard";
 
 const openAddTransaction = () => window.dispatchEvent(new CustomEvent("open-add-transaction"));
 const notifyChanged = () => window.dispatchEvent(new CustomEvent("transactions-changed"));
@@ -45,12 +46,18 @@ export default function Dashboard() {
     const familyId = member?.family_id;
     const [selectedMonth, setSelectedMonth] = useState<Date>(() => new Date());
     const { data, loading, error, reload } = useDashboardData(familyId, selectedMonth);
-    const { members, categories, accounts, transactions, mealVoucherBalance } = data;
+    const { members, categories, accounts, transactions, mealVoucherBalance, lastJointExpenseDate } = data;
 
     const month = format(selectedMonth, "yyyy-MM");
     const prevMonth = format(subMonths(selectedMonth, 1), "yyyy-MM");
     const monthLabel = formatMonthLabel(selectedMonth);
     const recordDate = endOfMonthISO(selectedMonth);
+
+    // Promemoria estratto: mese passato senza nessuna spesa dal conto comune
+    const isPastMonth = month < format(new Date(), "yyyy-MM");
+    const remindStatement = isPastMonth && !transactions.some(
+        t => t.type === "expense" && monthKey(t.date) === month && isJointAccount(t.accounts),
+    );
 
     // --- Ricorrenze (fixed_items): una sola volta per famiglia/mese, anche in StrictMode ---
     const recurringStarted = useRef<string | null>(null);
@@ -214,6 +221,7 @@ export default function Dashboard() {
                             busy={busy}
                             onRecord={handleRecordContribution}
                         />
+                        <JointStatementCard lastDate={lastJointExpenseDate} remind={remindStatement} monthLabel={monthLabel} />
                         {!isEmpty && (
                             <KpiGrid
                                 familySpend={stats.familySpend}

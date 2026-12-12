@@ -15,7 +15,7 @@ type NavItem = { icon: LucideIcon; href: string; label: string; match: (p: strin
 const startsWith = (p: string, base: string) => p === base || p.startsWith(base + "/");
 
 /** Route raggiungibili dalla pagina "Altro" (Famiglia & impostazioni). */
-const MORE_ROUTES = ["/share", "/calendar", "/reconciliation"];
+const MORE_ROUTES = ["/share", "/calendar", "/reconciliation", "/import"];
 
 const LEFT: NavItem[] = [
     { icon: Home, href: "/", label: "Home", match: p => p === "/" },

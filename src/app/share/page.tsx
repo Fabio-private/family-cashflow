@@ -6,6 +6,7 @@ import { useRouter } from "next/navigation";
 import {
     CalendarClock,
     CheckCircle2,
+    FileUp,
     ChevronRight,
     Copy,
     LogOut,
@@ -169,10 +170,12 @@ export default function FamilyPage() {
             <section>
                 <h2 className="section-title mb-2 px-1">Strumenti</h2>
                 <div className="card divide-y divide-slate-100 overflow-hidden">
+                    <ToolLink href="/import" icon={FileUp} tone="bg-indigo-50 text-indigo-600"
+                        title="Importa estratto conto comune" text="Carica l'Excel Fideuram: spese categorizzate in automatico" />
                     <ToolLink href="/calendar" icon={CalendarClock} tone="bg-violet-50 text-violet-600"
                         title="Calendario e ricorrenti" text="Spese fisse, quote mensili e scadenze" />
                     <ToolLink href="/reconciliation" icon={CheckCircle2} tone="bg-emerald-50 text-emerald-600"
-                        title="Riconciliazione estratto conto" text="Confronta il conto comune con l'app" />
+                        title="Confronto avanzato" text="Riconcilia un estratto conto movimento per movimento" />
                     <ToolLink href="/analytics" icon={PieChart} tone="bg-sky-50 text-sky-600"
                         title="Analisi" text="Dove vanno i soldi di famiglia" />
                 </div>

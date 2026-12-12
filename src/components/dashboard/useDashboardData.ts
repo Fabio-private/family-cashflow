@@ -16,9 +16,11 @@ export interface DashboardData {
     transactions: Transaction[];
     /** Saldo cumulativo dei conti buoni pasto (entrate − uscite, tutti i mesi). */
     mealVoucherBalance: number;
+    /** Data dell'ultima spesa registrata sul conto comune (qualsiasi mese), null se nessuna. */
+    lastJointExpenseDate: string | null;
 }
 
-const EMPTY: DashboardData = { members: [], categories: [], accounts: [], transactions: [], mealVoucherBalance: 0 };
+const EMPTY: DashboardData = { members: [], categories: [], accounts: [], transactions: [], mealVoucherBalance: 0, lastJointExpenseDate: null };
 
 /**
  * Carica in parallelo tutto ciò che serve alla Home per il mese `month`.
@@ -39,7 +41,7 @@ export function useDashboardData(familyId: string | undefined, month: Date) {
         const from = format(startOfMonth(subMonths(monthDate, 1)), "yyyy-MM-dd");
         const to = format(endOfMonth(monthDate), "yyyy-MM-dd");
 
-        const [mRes, cRes, aRes, tRes, bpRes] = await Promise.all([
+        const [mRes, cRes, aRes, tRes, bpRes, ljRes] = await Promise.all([
             supabase.from("family_members").select("*").eq("family_id", familyId),
             supabase.from("categories").select("*").eq("family_id", familyId).order("name"),
             supabase.from("accounts").select("*").eq("family_id", familyId),
@@ -57,6 +59,16 @@ export function useDashboardData(familyId: string | undefined, month: Date) {
                 .select("amount, type, accounts!inner(name)")
                 .eq("family_id", familyId)
                 .ilike("accounts.name", "%buoni pasto%"),
+            // Ultima spesa sul conto comune (cointestato, buoni pasto esclusi): promemoria import estratto.
+            supabase
+                .from("transactions")
+                .select("date, accounts!inner(owner_id, name)")
+                .eq("family_id", familyId)
+                .eq("type", "expense")
+                .is("accounts.owner_id", null)
+                .not("accounts.name", "ilike", "%buoni pasto%")
+                .order("date", { ascending: false })
+                .limit(1),
         ]);
         if (id !== reqId.current) return; // risposta superata da una richiesta più recente
 
@@ -80,6 +92,8 @@ export function useDashboardData(familyId: string | undefined, month: Date) {
             accounts: (aRes.data ?? []) as Account[],
             transactions: (tRes.data ?? []) as unknown as Transaction[],
             mealVoucherBalance,
+            // Errore non bloccante: la card mostra solo "nessun movimento"
+            lastJointExpenseDate: ((ljRes.data ?? []) as { date: string }[])[0]?.date ?? null,
         });
         setLoadedKey(monthStr);
     }, [familyId, monthStr]);

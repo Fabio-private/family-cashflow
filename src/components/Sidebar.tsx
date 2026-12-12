@@ -8,6 +8,7 @@ import {
     PieChart,
     CalendarClock,
     CheckCircle2,
+    FileUp,
     Users,
     LogOut,
     Plus,
@@ -24,7 +25,8 @@ const menuItems = [
     { icon: ListOrdered, href: "/transactions", label: "Movimenti", match: (p: string) => startsWith(p, "/transactions") },
     { icon: PieChart, href: "/analytics", label: "Analisi", match: (p: string) => startsWith(p, "/analytics") },
     { icon: CalendarClock, href: "/calendar", label: "Calendario", match: (p: string) => startsWith(p, "/calendar") },
-    { icon: CheckCircle2, href: "/reconciliation", label: "Estratto conto", match: (p: string) => startsWith(p, "/reconciliation") },
+    { icon: FileUp, href: "/import", label: "Importa estratto", match: (p: string) => startsWith(p, "/import") },
+    { icon: CheckCircle2, href: "/reconciliation", label: "Confronto", match: (p: string) => startsWith(p, "/reconciliation") },
     { icon: Users, href: "/share", label: "Famiglia", match: (p: string) => startsWith(p, "/share") },
 ];
 
